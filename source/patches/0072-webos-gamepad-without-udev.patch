@@ -3,10 +3,13 @@
 # no sysfs for jailed apps, SDL's webOS port polls /dev/input instead). On webOS the Linux fetcher now reads
 # /proc/bus/input/devices at start and every 3 s while pages read gamepads: devices with a js node and joystick or
 # gamepad buttons (BTN_JOYSTICK..BTN_THUMBR, udev's ID_INPUT_JOYSTICK test), not LG's remotes ("LGE ... RCU",
-# 0x9998/0x9999), are opened with their name and ids from that file. Also from webOS 8.3 the TV turns pad input into
-# navigation keys unless the window sets cloudgame_active (as SDL's webOS port does): BrowserView sets it while pages
-# read gamepads (GamepadProvider pause / resume), so a pad still moves around the browser otherwise. Logged as
-# "cn-gamepad:" in browser.log.
+# 0x9998/0x9999), are opened with their name and ids from that file. webOS 4 (Beanjar 4.4.3) makes the js nodes
+# root-only (0600) while the event nodes are open to the app's group: then the pad is read from its event node, with
+# joydev's button and axis numbering and axis correction rebuilt (linux joydev.c, facts only), so the standard
+# mappings work as with the js node (checked against the kernel's joydev: beanjar-runner jdtest). Also from webOS
+# 8.3 the TV turns pad input into navigation keys unless the window sets cloudgame_active (as SDL's webOS port does):
+# BrowserView sets it while pages read gamepads (GamepadProvider pause / resume), so a pad still moves around the
+# browser otherwise. Logged as "cn-gamepad:" in browser.log (LOG(ERROR): a release build prints only errors there).
 diff --git a/src/chrome/browser/ui/BUILD.gn b/src/chrome/browser/ui/BUILD.gn
 index 505d0b8..c50c392 100644
 --- a/src/chrome/browser/ui/BUILD.gn
@@ -22,7 +25,7 @@ index 505d0b8..c50c392 100644
  
    if (enable_offline_pages) {
 diff --git a/src/chrome/browser/ui/views/frame/browser_view.cc b/src/chrome/browser/ui/views/frame/browser_view.cc
-index acbc73e..bf83a8f 100644
+index acbc73e..365c002 100644
 --- a/src/chrome/browser/ui/views/frame/browser_view.cc
 +++ b/src/chrome/browser/ui/views/frame/browser_view.cc
 @@ -406,6 +406,17 @@
@@ -80,7 +83,7 @@ index acbc73e..bf83a8f 100644
 +    return;
 +  }
 +  g_webos_gamepad_in_use = in_use;
-+  LOG(WARNING) << "cn-gamepad: cloudgame_active " << (in_use ? "true" : "false");
++  LOG(ERROR) << "cn-gamepad: cloudgame_active " << (in_use ? "true" : "false");
 +  for (BrowserView* view : WebosBrowserViews()) {
 +    WebosSetCloudgameActive(view, in_use);
 +  }
@@ -119,10 +122,41 @@ index acbc73e..bf83a8f 100644
    // Register for screen capture exclusion updates. This is specific to
    // Document PiP windows, which are fully-fledged BrowserViews.
 diff --git a/src/device/gamepad/gamepad_device_linux.cc b/src/device/gamepad/gamepad_device_linux.cc
-index 9803654..85dcfa4 100644
+index 9803654..7cd699a 100644
 --- a/src/device/gamepad/gamepad_device_linux.cc
 +++ b/src/device/gamepad/gamepad_device_linux.cc
-@@ -532,6 +532,36 @@ bool GamepadDeviceLinux::OpenJoydevNode(const UdevGamepadLinux& pad_info,
+@@ -13,6 +13,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <iterator>
+ #include <string_view>
+ 
+ #include "base/compiler_specific.h"
+@@ -290,6 +291,22 @@ bool GamepadDeviceLinux::SupportsVibration() const {
+ }
+ 
+ void GamepadDeviceLinux::ReadPadState(Gamepad* pad) {
++#if defined(OS_WEBOS)
++  // chromium-native (patch 0072): a pad read from its event node (OpenEvdevAsJoydevWebos)
++  if (evdev_as_joydev_) {
++    bool pad_updated = ReadEvdevAsJoydevState(pad);
++    // as below: special keys get the indices joydev's numbering left free (after the first read)
++    if (!evdev_special_keys_initialized_)
++      InitializeEvdevSpecialKeys();
++    for (size_t button_index = 0; button_index < Gamepad::kButtonsLengthCap;
++         ++button_index) {
++      pad->buttons[button_index].used = button_indices_used_[button_index];
++    }
++    if (pad_updated)
++      pad->timestamp = GamepadDataFetcher::CurrentTimeInMicroseconds();
++    return;
++  }
++#endif
+   DCHECK(joydev_fd_.is_valid());
+ 
+   // Read button and axis events from the joydev device.
+@@ -532,8 +549,248 @@ bool GamepadDeviceLinux::OpenJoydevNode(const UdevGamepadLinux& pad_info,
    return true;
  }
  
@@ -154,16 +188,228 @@ index 9803654..85dcfa4 100644
 +  driver_ = xpad ? kGamepadDriverXpad : kGamepadDriverUnknown;
 +  return true;
 +}
++
++namespace {
++// webos-joydev-core begin (host test: beanjar-runner jdtest)
++// chromium-native (patch 0072): joydev's rules (linux drivers/input/joydev.c, joydev_connect and joydev_correct;
++// facts only), so a pad read from its event node gives the page what its js node would have: axes numbered by ABS
++// code, buttons from BTN_JOYSTICK up to KEY_MAX first and then BTN_MISC up to BTN_JOYSTICK - 1, axis values
++// corrected to -32767..32767 with the flat zone around the centre reported as 0.
++struct WebosJoydevCorr {
++  bool none = true;
++  int lo = 0, hi = 0, coef_lo = 0, coef_hi = 0;
++};
++WebosJoydevCorr WebosJoydevCorrection(int min, int max, int flat) {
++  WebosJoydevCorr c;
++  if (max == min)
++    return c;
++  c.none = false;
++  int t = (max + min) / 2;
++  c.lo = t - flat;
++  c.hi = t + flat;
++  t = (max - min) / 2 - 2 * flat;
++  if (t) {
++    c.coef_lo = (1 << 29) / t;
++    c.coef_hi = (1 << 29) / t;
++  }
++  return c;
++}
++int WebosJoydevCorrect(int value, const WebosJoydevCorr& c) {
++  if (!c.none) {
++    // the kernel multiplies in 32 bits (wrapping, -fno-strict-overflow)
++    auto mul = [](int a, int b) {
++      return static_cast<int32_t>(static_cast<uint32_t>(static_cast<int64_t>(a) * b));
++    };
++    value = value > c.lo ? (value < c.hi ? 0 : (mul(c.coef_hi, value - c.hi) >> 14))
++                         : (mul(c.coef_lo, value - c.lo) >> 14);
++  }
++  return std::clamp(value, -32767, 32767);
++}
++// has_key[code] for code 0..KEY_MAX -> index by (code - BTN_MISC): the button number, or -1
++std::vector<int> WebosJoydevKeyMap(const std::vector<bool>& has_key) {
++  std::vector<int> map(KEY_MAX - BTN_MISC + 1, -1);
++  int n = 0;
++  for (int i = BTN_JOYSTICK - BTN_MISC; i < KEY_MAX - BTN_MISC + 1; i++) {
++    if (has_key[i + BTN_MISC])
++      map[i] = n++;
++  }
++  for (int i = 0; i < BTN_JOYSTICK - BTN_MISC; i++) {
++    if (has_key[i + BTN_MISC])
++      map[i] = n++;
++  }
++  return map;
++}
++// has_abs[code] for code 0..ABS_MAX -> the axis number, or -1
++std::vector<int> WebosJoydevAbsMap(const std::vector<bool>& has_abs) {
++  std::vector<int> map(ABS_CNT, -1);
++  int n = 0;
++  for (int i = 0; i < ABS_CNT; i++) {
++    if (has_abs[i])
++      map[i] = n++;
++  }
++  return map;
++}
++// webos-joydev-core end
++}  // namespace
++
++bool GamepadDeviceLinux::OpenEvdevAsJoydevWebos(
++    const UdevGamepadLinux& js_info,
++    const UdevGamepadLinux& ev_info,
++    const std::string& name,
++    uint16_t vendor_id,
++    uint16_t product_id,
++    uint16_t version,
++    bool xpad) {
++  DCHECK(polling_runner_->RunsTasksInCurrentSequence());
++  CloseJoydevNode();
++  if (!OpenEvdevNode(ev_info)) {
++    // read-only is enough without rumble
++    evdev_fd_ = base::ScopedFD(open(ev_info.path.c_str(), O_RDONLY | O_NONBLOCK));
++    if (!evdev_fd_.is_valid())
++      return false;
++    supports_force_feedback_ = false;
++    bus_type_ = GetEvdevBusType(evdev_fd_);
++  }
++  unsigned long keybit[BITS_TO_LONGS(KEY_CNT)] = {};
++  unsigned long absbit[BITS_TO_LONGS(ABS_CNT)] = {};
++  if (HANDLE_EINTR(ioctl(evdev_fd_.get(), EVIOCGBIT(EV_KEY, sizeof(keybit)), keybit)) < 0)
++    std::fill(std::begin(keybit), std::end(keybit), 0UL);
++  if (HANDLE_EINTR(ioctl(evdev_fd_.get(), EVIOCGBIT(EV_ABS, sizeof(absbit)), absbit)) < 0)
++    std::fill(std::begin(absbit), std::end(absbit), 0UL);
++  std::vector<bool> has_key(KEY_CNT), has_abs(ABS_CNT);
++  for (int i = 0; i < KEY_CNT; i++)
++    has_key[i] = test_bit(i, keybit);
++  for (int i = 0; i < ABS_CNT; i++)
++    has_abs[i] = test_bit(i, absbit);
++  webos_key_index_ = WebosJoydevKeyMap(has_key);
++  webos_abs_index_ = WebosJoydevAbsMap(has_abs);
++  webos_abs_corr_.assign(ABS_CNT, WebosAxisCorrection());
++  for (int i = 0; i < ABS_CNT; i++) {
++    struct input_absinfo ai;
++    if (!has_abs[i] || HANDLE_EINTR(ioctl(evdev_fd_.get(), EVIOCGABS(i), &ai)) < 0)
++      continue;
++    const WebosJoydevCorr c = WebosJoydevCorrection(ai.minimum, ai.maximum, ai.flat);
++    webos_abs_corr_[i] = {c.none, c.lo, c.hi, c.coef_lo, c.coef_hi};
++  }
++
++  joydev_index_ = js_info.index;  // the pad's slot, as with its js node
++  vendor_id_ = vendor_id;
++  product_id_ = product_id;
++  hid_specification_version_ = version;
++  version_number_ = 0;
++  name_ = name;
++  gamepad_id_ =
++      GamepadIdList::Get().GetGamepadId(name_, vendor_id_, product_id_);
++  driver_ = xpad ? kGamepadDriverXpad : kGamepadDriverUnknown;
++  evdev_as_joydev_ = true;
++  evdev_as_joydev_synced_ = false;
++  return true;
++}
++
++bool GamepadDeviceLinux::ReadEvdevAsJoydevState(Gamepad* pad) {
++  DCHECK(polling_runner_->RunsTasksInCurrentSequence());
++  if (!evdev_fd_.is_valid())
++    return false;
++  auto correct = [this](int code, int value) {
++    WebosJoydevCorr c;
++    c.none = webos_abs_corr_[code].none;
++    c.lo = webos_abs_corr_[code].lo;
++    c.hi = webos_abs_corr_[code].hi;
++    c.coef_lo = webos_abs_corr_[code].coef_lo;
++    c.coef_hi = webos_abs_corr_[code].coef_hi;
++    return WebosJoydevCorrect(value, c);
++  };
++  auto set_button = [pad](int index, bool pressed) {
++    pad->buttons[index].used = true;
++    pad->buttons[index].pressed = pressed;
++    pad->buttons[index].value = pressed ? 1.0 : 0.0;
++    if (static_cast<unsigned>(index) >= pad->buttons_length)
++      pad->buttons_length = index + 1;
++  };
++  auto set_axis = [pad](int index, int value) {
++    pad->axes[index] = value / kMaxLinuxAxisValue;
++    pad->axes_used |= 1 << index;
++    if (static_cast<unsigned>(index) >= pad->axes_length)
++      pad->axes_length = index + 1;
++  };
++  bool pad_updated = false;
++  if (!evdev_as_joydev_synced_) {
++    // the current state of every button and axis, as joydev's JS_EVENT_INIT events on open; again after the
++    // kernel dropped events (SYN_DROPPED)
++    evdev_as_joydev_synced_ = true;
++    unsigned long keystate[BITS_TO_LONGS(KEY_CNT)] = {};
++    if (HANDLE_EINTR(ioctl(evdev_fd_.get(), EVIOCGKEY(sizeof(keystate)), keystate)) < 0)
++      std::fill(std::begin(keystate), std::end(keystate), 0UL);
++    for (int code = BTN_MISC; code <= KEY_MAX; code++) {
++      const int index = webos_key_index_[code - BTN_MISC];
++      if (index < 0 || index >= static_cast<int>(Gamepad::kButtonsLengthCap))
++        continue;
++      set_button(index, test_bit(code, keystate));
++      button_indices_used_[index] = true;
++    }
++    for (int code = 0; code < ABS_CNT; code++) {
++      const int index = webos_abs_index_[code];
++      struct input_absinfo ai;
++      if (index < 0 || index >= static_cast<int>(Gamepad::kAxesLengthCap) ||
++          HANDLE_EINTR(ioctl(evdev_fd_.get(), EVIOCGABS(code), &ai)) < 0)
++        continue;
++      set_axis(index, correct(code, ai.value));
++    }
++    pad_updated = true;
++  }
++  input_event ev;
++  ssize_t bytes_read;
++  while ((bytes_read = HANDLE_EINTR(read(evdev_fd_.get(), &ev, sizeof(input_event)))) > 0) {
++    if (static_cast<size_t>(bytes_read) < sizeof(input_event))
++      break;
++    if (ev.type == EV_SYN && ev.code == SYN_DROPPED) {
++      evdev_as_joydev_synced_ = false;  // read the whole state again next time
++      continue;
++    }
++    if (ev.type == EV_KEY && ev.value != 2) {  // 2: autorepeat, which joydev drops too
++      if (ev.code >= BTN_MISC && ev.code <= KEY_MAX) {
++        const int index = webos_key_index_[ev.code - BTN_MISC];
++        if (index >= 0 && index < static_cast<int>(Gamepad::kButtonsLengthCap)) {
++          set_button(index, ev.value);
++          pad_updated = true;
++        }
++      } else if (!special_button_map_.empty()) {
++        // keys below BTN_MISC that joydev doesn't report (Home, Back, ...): ReadEvdevSpecialKeys's job, done here
++        // because this loop reads the event node
++        for (size_t special_index = 0; special_index < kSpecialKeysLen; ++special_index) {
++          const int index = special_button_map_[special_index];
++          if (index >= 0 && ev.code == kSpecialKeys[special_index]) {
++            pad->buttons[index].pressed = ev.value;
++            pad->buttons[index].value = ev.value ? 1.0 : 0.0;
++            pad_updated = true;
++          }
++        }
++      }
++    } else if (ev.type == EV_ABS && ev.code < ABS_CNT) {
++      const int index = webos_abs_index_[ev.code];
++      if (index >= 0 && index < static_cast<int>(Gamepad::kAxesLengthCap)) {
++        set_axis(index, correct(ev.code, ev.value));
++        pad_updated = true;
++      }
++    }
++  }
++  return pad_updated;
++}
 +#endif  // defined(OS_WEBOS)
 +
  void GamepadDeviceLinux::CloseJoydevNode() {
    DCHECK(polling_runner_->RunsTasksInCurrentSequence());
++#if defined(OS_WEBOS)
++  evdev_as_joydev_ = false;  // chromium-native (patch 0072)
++#endif
    joydev_fd_.reset();
+   joydev_index_ = -1;
+   vendor_id_ = 0;
 diff --git a/src/device/gamepad/gamepad_device_linux.h b/src/device/gamepad/gamepad_device_linux.h
-index ecd0fe3..8a52cab 100644
+index ecd0fe3..b7250e8 100644
 --- a/src/device/gamepad/gamepad_device_linux.h
 +++ b/src/device/gamepad/gamepad_device_linux.h
-@@ -78,6 +78,16 @@ class GamepadDeviceLinux final : public AbstractHapticGamepad {
+@@ -78,6 +78,29 @@ class GamepadDeviceLinux final : public AbstractHapticGamepad {
  
    // Opens the joydev device node and queries device info.
    bool OpenJoydevNode(const UdevGamepadLinux& pad_info, udev_device* device);
@@ -176,12 +422,48 @@ index ecd0fe3..8a52cab 100644
 +                           uint16_t product_id,
 +                           uint16_t version,
 +                           bool xpad);
++  // chromium-native (patch 0074): webOS 4 makes the js nodes root-only (0600)
++  // while the event nodes are open to the app. Uses the event node and gives
++  // the page the same button and axis numbers and axis values as joydev, so the
++  // standard mappings work unchanged. joydev_index_ stays the js number (the
++  // pad's slot); joydev_fd_ stays closed.
++  bool OpenEvdevAsJoydevWebos(const UdevGamepadLinux& js_info,
++                              const UdevGamepadLinux& ev_info,
++                              const std::string& name,
++                              uint16_t vendor_id,
++                              uint16_t product_id,
++                              uint16_t version,
++                              bool xpad);
++  bool IsEvdevAsJoydevWebos() const { return evdev_as_joydev_; }
 +#endif
  
    // Closes the joydev device node and clears device info.
    void CloseJoydevNode();
+@@ -170,6 +193,22 @@ class GamepadDeviceLinux final : public AbstractHapticGamepad {
+   // button is not mapped. Empty if no special buttons are mapped.
+   std::vector<int> special_button_map_;
+ 
++#if defined(OS_WEBOS)
++  // chromium-native (patch 0074): joydev's numbering and axis correction,
++  // rebuilt from the event node (OpenEvdevAsJoydevWebos).
++  struct WebosAxisCorrection {
++    bool none = true;    // min == max: the value goes on unchanged
++    int lo = 0, hi = 0;  // the flat zone around the centre
++    int coef_lo = 0, coef_hi = 0;
++  };
++  bool ReadEvdevAsJoydevState(Gamepad* pad);
++  bool evdev_as_joydev_ = false;
++  bool evdev_as_joydev_synced_ = false;  // initial state read (joydev's INIT events)
++  std::vector<int> webos_key_index_;   // key code - BTN_MISC -> button index or -1
++  std::vector<int> webos_abs_index_;   // ABS code -> axis index or -1
++  std::vector<WebosAxisCorrection> webos_abs_corr_;  // by ABS code
++#endif
++
+   // The file descriptor for the device's hidraw node.
+   base::ScopedFD hidraw_fd_;
+ 
 diff --git a/src/device/gamepad/gamepad_platform_data_fetcher_linux.cc b/src/device/gamepad/gamepad_platform_data_fetcher_linux.cc
-index a6d55e2..c93a837 100644
+index a6d55e2..4178ee2 100644
 --- a/src/device/gamepad/gamepad_platform_data_fetcher_linux.cc
 +++ b/src/device/gamepad/gamepad_platform_data_fetcher_linux.cc
 @@ -28,6 +28,18 @@
@@ -241,7 +523,7 @@ index a6d55e2..c93a837 100644
  
    // Update our internal state.
    for (const auto& device : devices_) {
-@@ -378,6 +407,225 @@ void GamepadPlatformDataFetcherLinux::OnHidrawDeviceOpened(
+@@ -378,6 +407,242 @@ void GamepadPlatformDataFetcherLinux::OnHidrawDeviceOpened(
    pad.vibration_actuator.not_null = device->SupportsVibration();
  }
  
@@ -308,7 +590,7 @@ index a6d55e2..c93a837 100644
 +  if (!f) {
 +    if (!webos_scan_logged_) {
 +      webos_scan_logged_ = true;
-+      LOG(WARNING) << "cn-gamepad: /proc/bus/input/devices not readable (errno "
++      LOG(ERROR) << "cn-gamepad: /proc/bus/input/devices not readable (errno "
 +                   << errno << "), no gamepads";
 +    }
 +    return;
@@ -404,15 +686,34 @@ index a6d55e2..c93a837 100644
 +  // xpad (the kernel's Xbox driver) needs its own button order; udev would
 +  // name the driver, /proc does not. Microsoft pads on USB use it.
 +  const bool xpad = dev.bus == 0x03 && dev.vendor == 0x045e;
++  const std::string ev_path = "/dev/input/event" + base::NumberToString(dev.event);
++  UdevGamepadLinux ev_info(UdevGamepadLinux::Type::EVDEV, dev.event, ev_path,
++                           dev.key);
++  bool evdev_as_joydev = false;
 +  if (!device->OpenJoydevNodeWebos(js_info, dev.name, dev.vendor, dev.product,
 +                                   dev.version, xpad)) {
-+    if (webos_failed_logged_.insert(dev.key).second) {
-+      LOG(WARNING) << "cn-gamepad: cannot open " << js_path << " for \""
-+                   << dev.name << "\" (errno " << errno << ")";
++    const int js_errno = errno;
++    // webOS 4 (Beanjar 4.4.3): js nodes are root-only (0600), the event nodes
++    // are open to the app's group. Read the pad from its event node then.
++    if (dev.event >= 0 &&
++        device->OpenEvdevAsJoydevWebos(js_info, ev_info, dev.name, dev.vendor,
++                                       dev.product, dev.version, xpad)) {
++      evdev_as_joydev = true;
++      if (webos_failed_logged_.insert(dev.key).second) {
++        LOG(ERROR) << "cn-gamepad: " << js_path << " not readable (errno "
++                   << js_errno << "), reading " << ev_path << " instead";
++      }
++    } else {
++      const int ev_errno = errno;
++      if (webos_failed_logged_.insert(dev.key).second) {
++        LOG(ERROR) << "cn-gamepad: cannot open " << js_path << " (errno "
++                   << js_errno << ") or " << ev_path << " (errno " << ev_errno
++                   << ") for \"" << dev.name << "\"";
++      }
++      if (device->IsEmpty())
++        RemoveDevice(device);
++      return false;
 +    }
-+    if (device->IsEmpty())
-+      RemoveDevice(device);
-+    return false;
 +  }
 +  if (GamepadIsExcluded(dev.vendor, dev.product)) {
 +    device->CloseJoydevNode();
@@ -428,12 +729,8 @@ index a6d55e2..c93a837 100644
 +    RemoveDevice(device);
 +    return false;
 +  }
-+  if (dev.event >= 0) {
-+    UdevGamepadLinux ev_info(UdevGamepadLinux::Type::EVDEV, dev.event,
-+                             "/dev/input/event" + base::NumberToString(dev.event),
-+                             dev.key);
++  if (dev.event >= 0 && !evdev_as_joydev)
 +    device->OpenEvdevNode(ev_info);  // rumble and the special keys only
-+  }
 +  state->mapper = device->GetMappingFunction();
 +  Gamepad& pad = state->data;
 +  UpdateGamepadStrings(dev.name, dev.vendor, dev.product,
@@ -441,10 +738,12 @@ index a6d55e2..c93a837 100644
 +  pad.vibration_actuator.type = GamepadHapticActuatorType::kDualRumble;
 +  pad.vibration_actuator.not_null = device->SupportsVibration();
 +  pad.connected = true;
-+  LOG(WARNING) << "cn-gamepad: connected \"" << dev.name << "\" "
-+               << base::StringPrintf("%04x:%04x", dev.vendor, dev.product)
-+               << " js" << dev.js << " event" << dev.event
-+               << (state->mapper ? ", standard mapping" : ", no mapping");
++  // LOG(ERROR): only errors reach browser.log (stderr) in a release build
++  LOG(ERROR) << "cn-gamepad: connected \"" << dev.name << "\" "
++             << base::StringPrintf("%04x:%04x", dev.vendor, dev.product)
++             << " js" << dev.js << " event" << dev.event
++             << (evdev_as_joydev ? " (read from the event node)" : "")
++             << (state->mapper ? ", standard mapping" : ", no mapping");
 +  return true;
 +}
 +
@@ -453,7 +752,7 @@ index a6d55e2..c93a837 100644
 +  for (auto it = devices_.begin(); it != devices_.end(); ++it) {
 +    GamepadDeviceLinux* device = it->get();
 +    if (device->IsSameDevice(probe)) {
-+      LOG(WARNING) << "cn-gamepad: disconnected \"" << device->GetName()
++      LOG(ERROR) << "cn-gamepad: disconnected \"" << device->GetName()
 +                   << "\" js" << device->GetJoydevIndex();
 +      device->CloseEvdevNode();
 +      device->CloseJoydevNode();
