@@ -11,9 +11,9 @@
 #   from the AudioSpecificConfig, Opus packets go with the OpusHead. New messages: AUDIOCFG (10, before OPEN) and
 #   VOLUME (11; the page's volume, since compressed audio can't be scaled here). media.opts "esaudio=off" keeps PCM.
 # Facts only from Kodi (MediaPipelineWebOS), SS4S (smp_player.c) and Wren: which codecs and JSON keys LG's player
-# takes. No code from them.
+# takes. No code from them. Its log lines are LOG(ERROR): a release build prints only errors to browser.log.
 diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/renderer/media/cn_ndl_renderer.cc
-index e9f1a36..8a60d51 100644
+index e9f1a36..2feeaa5 100644
 --- a/src/content/renderer/media/cn_ndl_renderer.cc
 +++ b/src/content/renderer/media/cn_ndl_renderer.cc
 @@ -50,6 +50,12 @@ namespace content {
@@ -101,7 +101,7 @@ index e9f1a36..8a60d51 100644
      LOG(WARNING) << "cn-ndl: hardware video " << media::GetCodecName(vcfg_.codec()) << " "
                   << vcfg_.natural_size().ToString() << (audio_ ? " + audio" : "");
 +    if (audio_ && UseEsAudio(audio_->audio_decoder_config())) {
-+      LOG(WARNING) << "cn-ndl: audio " << media::GetCodecName(audio_->audio_decoder_config().codec())
++      LOG(ERROR) << "cn-ndl: audio " << media::GetCodecName(audio_->audio_decoder_config().codec())
 +                   << " to the TV's decoder, " << audio_->audio_decoder_config().samples_per_second() << " Hz, "
 +                   << audio_->audio_decoder_config().channels() << " channels";
 +      FinishInit(std::move(init_cb));
@@ -238,13 +238,13 @@ index e9f1a36..8a60d51 100644
 +      const auto ac = audio_->audio_decoder_config();
 +      const int old_codec = es_codec_, old_rate = es_rate_, old_channels = es_channels_;
 +      if (!UseEsAudio(ac)) {  // a codec the TV's decoder doesn't get from us (no decoder here either)
-+        LOG(WARNING) << "cn-ndl: audio changed to " << media::GetCodecName(ac.codec()) << " mid-stream, stopping";
++        LOG(ERROR) << "cn-ndl: audio changed to " << media::GetCodecName(ac.codec()) << " mid-stream, stopping";
 +        client_->OnError(media::PIPELINE_ERROR_DECODE);
 +        return;
 +      }
 +      if (es_codec_ != old_codec || es_rate_ != old_rate || es_channels_ != old_channels) {
 +        // LG's player is loaded for one audio format: a new stream, as for a video codec switch
-+        LOG(WARNING) << "cn-ndl: audio format changed mid-stream, new stream";
++        LOG(ERROR) << "cn-ndl: audio format changed mid-stream, new stream";
 +        audio_anchored_ = false;
 +        SendOpen();
 +      }
