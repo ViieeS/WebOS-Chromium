@@ -75,9 +75,19 @@ else
 	fi
 fi
 # Fresh start: webOS ends Chrome with a kill, and Chrome would restore every old tab on the next launch, until a dozen
-# pages shared the one renderer and the TV was swapping. Each launch starts with only the start page.
-rm -rf "$S/profile/Default/Sessions" "$S/profile/Default/Current Session" "$S/profile/Default/Current Tabs" \
-	"$S/profile/Default/Last Session" "$S/profile/Default/Last Tabs"
+# pages shared the one renderer and the TV was swapping. Each launch starts with only the start page, unless the user
+# chose Settings > On startup > "Continue where you left off" (issue #42): session.restore_on_startup 1, or 6 (also
+# open specific pages). Then the saved session stays and Chrome restores it (it does so after a kill too: the
+# exit_type fix above and --hide-crash-restore-bubble). TV Tools unloads background tabs when memory runs low.
+# Without the key Chrome opens the New Tab page (its default), and so do we. The decision goes to $T/session.txt.
+# Preferences also holds the key under protection.macs with a quoted hash, so only a numeric value counts.
+RESTORE=$(grep -o '"restore_on_startup":[0-9][0-9]*' "$P" 2>/dev/null | head -n 1); RESTORE=${RESTORE#*:}
+case "$RESTORE" in
+1|6) echo "restore_on_startup $RESTORE: last session kept" > "$T/session.txt" ;;
+*)	echo "restore_on_startup ${RESTORE:-not set}: last session deleted, fresh start" > "$T/session.txt"
+	rm -rf "$S/profile/Default/Sessions" "$S/profile/Default/Current Session" "$S/profile/Default/Current Tabs" \
+		"$S/profile/Default/Last Session" "$S/profile/Default/Last Tabs" ;;
+esac
 # New app id (0.0.67): Chromium moved from org.nativechromium.browser to io.github.sarahahzub.chromium. The new app
 # runs as another user and can't read the old profile (700), so the old id's last release (it has bin/moved-to) leaves
 # copies of the bookmarks, history and their icons in <old app>/data/handover at every start and opens moved.html.
@@ -292,7 +302,7 @@ if [ -x "$B/chrome" ]; then
 		rm -rf "$CL.prev"; [ -d "$CL" ] && mv "$CL" "$CL.prev"; mkdir -p "$CL"
 		( save() {
 			tail -n 400 "$T/browser.log" > "$CL/browser.log" 2>/dev/null; cp -f "$T/media.log" "$CL/media.log" 2>/dev/null
-			cp -f "$T/mem.txt" "$CL/mem.txt" 2>/dev/null; cp -f "$T/guard.log" "$CL/guard.log" 2>/dev/null
+			cp -f "$T/mem.txt" "$CL/mem.txt" 2>/dev/null; cp -f "$T/guard.log" "$CL/guard.log" 2>/dev/null; cp -f "$T/session.txt" "$CL/session.txt" 2>/dev/null
 		  }
 		  : > "$T/mem.txt"; m=0
 		  while sleep 60; do
