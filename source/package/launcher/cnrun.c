@@ -31,6 +31,7 @@
 #include <libgen.h>
 #include <stdbool.h>
 #include <poll.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>
 #include <stdint.h>
@@ -82,6 +83,36 @@ static void L(const char *f, ...) {
   struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t);
   fprintf(lg, "%5ld.%03ld ", (long)t.tv_sec % 100000, t.tv_nsec / 1000000);
   va_list a; va_start(a, f); vfprintf(lg, f, a); va_end(a); fputc('\n', lg); fflush(lg);
+}
+
+// ---- where the launcher is in LG's libraries (added for 1.1.8's SIGBUS, see CN_OPEN in on_msg) ----
+// CRUMB("name") before a call into LG's NDL, CRUMB(NULL) after it. A fatal signal writes the crumb to media.log,
+// and a watchdog thread logs a call that has taken more than 5 s, so a crash or hang inside NDL shows which call.
+static const char *volatile crumb;
+static volatile long crumb_since;  // CLOCK_MONOTONIC seconds when the crumb was set
+static long mono_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec; }
+#define CRUMB(s) do { crumb_since = mono_s(); crumb = (s); } while (0)
+static void crumb_fatal(int sig) {
+  char m[160]; const char *c = crumb;
+  int n = snprintf(m, sizeof m, "fatal signal %d in %s\n", sig, c ? c : "the launcher's own code");
+  if (lg && n > 0) { ssize_t w = write(fileno(lg), m, (size_t)n); (void)w; }
+  signal(sig, SIG_DFL); raise(sig);
+}
+static void *crumb_watch(void *arg) {
+  const char *seen = NULL; long seen_since = 0; int told = 0;
+  for (;;) {
+    sleep(1);
+    const char *c = crumb; long since = crumb_since;
+    if (c != seen || since != seen_since) { seen = c; seen_since = since; told = 0; continue; }
+    if (c && !told && mono_s() - since >= 5) { told = 1; L("still in %s after %ld s", c, mono_s() - since); }
+  }
+  return arg;
+}
+static void crumb_setup(void) {
+  struct sigaction sa; memset(&sa, 0, sizeof sa); sa.sa_handler = crumb_fatal; sa.sa_flags = SA_RESETHAND;
+  int sigs[] = { SIGSEGV, SIGBUS, SIGABRT, SIGILL, SIGFPE };
+  for (unsigned i = 0; i < sizeof sigs / sizeof sigs[0]; i++) sigaction(sigs[i], &sa, NULL);
+  pthread_t t; if (!pthread_create(&t, NULL, crumb_watch, NULL)) pthread_detach(t);
 }
 
 // ---- NDL (dlopen) ----
@@ -211,7 +242,10 @@ static void es_audiocfg(const unsigned char *p, uint32_t len) {
 static void es_apply_volume(const char *why) {
   if (!smp_self || !smp_setvol || !es_rewritten) return;
   char m[96]; snprintf(m, sizeof m, "{\"volume\":%d,\"ease\":{\"duration\":0,\"type\":\"Linear\"}}", es_vol);
+  const char *prev = crumb; long prev_since = crumb_since;
+  CRUMB("StarfishMediaAPIs::setVolume");
   _Bool r = smp_setvol(smp_self, m);
+  crumb = prev; crumb_since = prev_since;
   L("smp setVolume %d (%s) = %d", es_vol, why, r);
 }
 // libplayerAPIs has Feed under the C++11 string ABI name, so cn_smp_load switches NDL's loads to BUFFERSTREAM
@@ -292,6 +326,7 @@ _Bool cn_smp_load(void *self, const char *payload, void (*cb)(int, long long, co
     if (h) *(void **)&real = dlsym(h, "_ZN17StarfishMediaAPIs4LoadEPKcPFvixS1_E");
     if (!real) { L("smp: libplayerAPIs Load not found (%s)", dlerror()); return 0; }
   }
+  CRUMB("cn_smp_load (rewriting NDL's load message)");
   const char *msg = payload ? payload : "";
   char *c = NULL;
   smp_feeds_logged = 0; smp_pts_scale = 1;
@@ -309,7 +344,9 @@ _Bool cn_smp_load(void *self, const char *payload, void (*cb)(int, long long, co
     msg = c; smp_pts_scale = 1000000;  // ms -> ns
   }
   L("smp load%s: %s", c ? " (BUFFERSTREAM)" : " (NDL's game player)", msg);
+  CRUMB("StarfishMediaAPIs::Load (from NDL_DirectMediaLoad)");
   _Bool r = real(self, msg, cb);
+  CRUMB("NDL_DirectMediaLoad (after StarfishMediaAPIs::Load)");
   L("smp load = %d", r);
   smp_self = c && r ? self : NULL;
   es_rewritten = c && r && es_cur.codec;
@@ -713,8 +750,8 @@ static void stream_close(const char *why) {
     if (old_aopen) { int r = ndl1_aclose(); L("audio close (%s) = %d", why, r); old_aopen = 0; }
     if (old_vopen) { int r = ndl1_vclose(); L("video close (%s) = %d", why, r); old_vopen = 0; }
     loaded = 0;
-  } else if (loaded) { int r = ndl_unload(); L("unload (%s) = %d", why, r); loaded = 0; }
-  if (inited) { int r = ndl_quit(); L("quit = %d", r); inited = 0; }
+  } else if (loaded) { CRUMB("NDL_DirectMediaUnload"); int r = ndl_unload(); CRUMB(NULL); L("unload (%s) = %d", why, r); loaded = 0; }
+  if (inited) { CRUMB("NDL_DirectMediaQuit"); int r = ndl_quit(); CRUMB(NULL); L("quit = %d", r); inited = 0; }
   cur_owner = -1; memset(cur_token, 0, sizeof cur_token);
 }
 
@@ -821,8 +858,11 @@ static void stream_open(int fd, const struct cn_open *o) {
   if (ndl_mode == 1) { stream_open_old(fd, o); return; }
   const char *wid = chrome_window_id;
   if (!wid[0]) { if (!wayland_up()) return; wid = window_id; }
+  CRUMB("NDL_DirectMediaSetWindowId");
   int r = ndl_setwin(wid);
+  CRUMB("NDL_DirectMediaInit");
   int r2 = ndl_init(app_id);
+  CRUMB(NULL);
   if (r2) { L("init = %d (%s)", r2, ndl_err()); return; }
   inited = 1;
   NDL_DATA_INFO info; memset(&info, 0, sizeof info);
@@ -835,7 +875,9 @@ static void stream_open(int fd, const struct cn_open *o) {
   // compressed audio: the AUDIOCFG the renderer sent just before this OPEN; cn_smp_load puts it in the load message
   if (es_cfg.codec && o->audio_rate && !memcmp(es_cfg.token, o->token, sizeof o->token)) es_cur = es_cfg;
   es_afeeds = 0; es_vol = 100;  // the renderer sends VOLUME right after its OPEN
+  CRUMB("NDL_DirectMediaLoad");
   int r3 = ndl_load(&info, load_cb);
+  CRUMB(NULL);
   if (es_cur.codec && !r3 && !es_rewritten) {
     // NDL kept its game player (PCM only): drop the compressed audio and feed silence, as for a stream without audio
     L("compressed audio: the load stayed on NDL's game player, stream plays without sound");
@@ -861,7 +903,10 @@ static void on_msg(int fd, uint32_t type, unsigned char *p, uint32_t len) {
   static int16_t silence[1600 * 2];
   switch (type) {
   case CN_OPEN:
-    if (len >= sizeof(struct cn_open)) stream_open(fd, (const struct cn_open *)p);
+    // copied out first: messages sit at any offset in the read buffer, and the compiler may load cn_open's 8-byte
+    // fields with LDRD, which faults (SIGBUS) on an address that isn't 4-byte aligned (1.1.8 before this fix, after
+    // a 5-byte AUDIOCFG header)
+    if (len >= sizeof(struct cn_open)) { struct cn_open o; memcpy(&o, p, sizeof o); stream_open(fd, &o); }
     break;
   case CN_VIDEO: case CN_AUDIO: {
     if (!loaded || fd != cur_owner || len < 8) break;
@@ -906,7 +951,7 @@ static void on_msg(int fd, uint32_t type, unsigned char *p, uint32_t len) {
   }
   case CN_GEOM: {
     if (len < sizeof(struct cn_geom)) break;
-    const struct cn_geom *g = (const struct cn_geom *)p;
+    struct cn_geom gm; memcpy(&gm, p, sizeof gm); const struct cn_geom *g = &gm;  // aligned copy, as for OPEN
     if (g->x != geom_x || g->y != geom_y || g->w != geom_w || g->h != geom_h) {
       geom_x = g->x; geom_y = g->y; geom_w = g->w; geom_h = g->h;
       if (loaded && sf_api && sf_mode == SF_ACB) sf_place();
@@ -1480,6 +1525,7 @@ int main(int argc, char **argv) {
   char tdir[600], sock[700], logp[700], script[700];
   snprintf(tdir, sizeof tdir, "/tmp/%s", app_id); mkdir(tdir, 0700);
   snprintf(logp, sizeof logp, "%s/media.log", tdir); lg = fopen(logp, "w");
+  crumb_setup();
   snprintf(sock, sizeof sock, "%s/media.sock", tdir);
   snprintf(script, sizeof script, "%s/run.sh", bin);
   if (tv_too_old(tdir, bin)) return 1;
