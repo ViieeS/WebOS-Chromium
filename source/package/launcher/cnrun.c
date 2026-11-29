@@ -191,16 +191,22 @@ static void *smp_self;  // NDL's player object while the current stream runs on 
 // ---- compressed audio (patch 0073) ----
 // Since 1.1.8 the renderer can send AAC and Opus as they are, and LG's buffered player decodes them, as LG's own web
 // runtime does for <video>. Before, the renderer decoded to PCM and sent it on a 150 ms lead with timestamps from
-// the wall clock; #37 heard short repeats there. Only on BUFFERSTREAM (webOS 5+, cn_smp_load below, the default):
-// NDL's game player takes only PCM, and webOS 4's ACB path keeps PCM. The load message's audio part follows the
+// the wall clock; #37 heard short repeats there. On BUFFERSTREAM through NDL (webOS 5+, cn_smp_load below, the
+// default): AAC and Opus. NDL's game player takes only PCM. On webOS 4's direct player (sf_open, ACB) only with
+// media.opts "esaudio=on" for now, and AAC only: Wren's notes (sostk/webos-wpe-browser 0.3.4 alphas) found AAC
+// playing along with the picture through LG's pipeline on webOS 4 and Opus not supported there; Kodi's webOS player
+// sends compressed audio the same way on webOS 4. The load message's audio part follows the
 // form SS4S sends (mariotaku/ss4s modules/webos/smp/src/smp_player.c, LGPL-3.0; only the JSON keys are taken):
 // "AAC" + aacInfo {channels, format "adts", frequency (kHz), profile}, "OPUS" + opusInfo {channels, sampleRate
 // (kHz), streamHeader (OpusHead, base64)}. media.opts "esaudio=off": PCM as before; "esaudio=aac": AAC only.
 static int es_ok;  // the launcher offers compressed audio (CN_MEDIA_ES_AUDIO set)
+static int es_codecs;  // the codecs it offers, bit (1 << AUDIOCFG codec): 2 AAC, 4 Opus
 static struct { uint64_t token[2]; int codec; char info[512]; } es_cfg, es_cur;  // last AUDIOCFG; the current stream's
 static int es_rewritten;  // the current stream's load went to BUFFERSTREAM with es_cur's codec
+static void *es_obj;      // the current stream's player object while it plays compressed audio (for setVolume)
+static int es_vol_ready;  // direct player: the volume was set again after LG's "load completed"
 static int es_vol = 100;  // the page's volume for LG's player, 0..100
-static int o_es_silent;   // compressed audio came but the load stayed on NDL's game player: audio is dropped
+static int o_es_silent;   // compressed audio this stream's player can't take: dropped, the stream plays without sound
 static long es_afeeds;
 static _Bool (*smp_setvol)(void *, const char *);
 static void b64(const unsigned char *in, size_t n, char *out, size_t outn) {
@@ -240,11 +246,11 @@ static void es_audiocfg(const unsigned char *p, uint32_t len) {
   L("audio cfg: %s %d Hz, %d ch, header %u bytes", c.codec == 1 ? "AAC" : "Opus", c.rate, c.channels, hl);
 }
 static void es_apply_volume(const char *why) {
-  if (!smp_self || !smp_setvol || !es_rewritten) return;
+  if (!es_obj || !smp_setvol) return;
   char m[96]; snprintf(m, sizeof m, "{\"volume\":%d,\"ease\":{\"duration\":0,\"type\":\"Linear\"}}", es_vol);
   const char *prev = crumb; long prev_since = crumb_since;
   CRUMB("StarfishMediaAPIs::setVolume");
-  _Bool r = smp_setvol(smp_self, m);
+  _Bool r = smp_setvol(es_obj, m);
   crumb = prev; crumb_since = prev_since;
   L("smp setVolume %d (%s) = %d", es_vol, why, r);
 }
@@ -262,8 +268,21 @@ static void es_setup(const char *opts) {
   if (!smp_setvol) { L("compressed audio: off (no StarfishMediaAPIs::setVolume)"); return; }
   es_ok = 1;
   const char *codecs = strstr(opts, "esaudio=aac") ? "aac" : "aac,opus";
+  es_codecs = strstr(opts, "esaudio=aac") ? 1 << 1 : 1 << 1 | 1 << 2;
   setenv("CN_MEDIA_ES_AUDIO", codecs, 1);
   L("compressed audio: %s", codecs);
+}
+// The direct player (webOS 4, sf_open): AAC only, and only with media.opts "esaudio=on" until a webOS 4 TV has
+// confirmed the sound (issue #37). Needs setVolume too, so muted pages stay muted.
+static void es_setup_direct(const char *opts) {
+  if (!strstr(opts, "esaudio=on")) { L("compressed audio: off (direct player; media.opts esaudio=on tries AAC)"); return; }
+  void *h = dlopen("libplayerAPIs.so.1", RTLD_NOW | RTLD_LOCAL);
+  if (h) *(void **)&smp_setvol = dlsym(h, "_ZN17StarfishMediaAPIs9setVolumeEPKc");
+  if (!smp_setvol) { L("compressed audio: off (direct player: no StarfishMediaAPIs::setVolume)"); return; }
+  es_ok = 1;
+  es_codecs = 1 << 1;
+  setenv("CN_MEDIA_ES_AUDIO", "aac", 1);
+  L("compressed audio: aac (direct player, esaudio=on)");
 }
 static int smp_json_int(const char *s, const char *key, int def) {
   char pat[64]; snprintf(pat, sizeof pat, "\"%s\":", key);
@@ -350,6 +369,7 @@ _Bool cn_smp_load(void *self, const char *payload, void (*cb)(int, long long, co
   L("smp load = %d", r);
   smp_self = c && r ? self : NULL;
   es_rewritten = c && r && es_cur.codec;
+  es_obj = es_rewritten ? self : NULL;
   free(c);
   return r;
 }
@@ -626,6 +646,34 @@ static void sf_event(int type, long long num, const char *str) {
   }
 }
 
+// The direct player's load message: BUFFERSTREAM with the stream's video codec, and PCM audio, or the compressed
+// audio of es_cur (patch 0073: AAC with aacInfo, webOS 4 with media.opts esaudio=on).
+static void sf_load_message(char *msg, size_t n, const struct cn_open *o, const char *codec, const char *window,
+                            int audio, int nopause) {
+  int w = o->width > 1920 ? o->width : 1920, h = o->height > 1080 ? o->height : 1080;  // see smp_buffer_payload
+  char win[160] = "", aud[48] = "", info[sizeof es_cur.info] = "";
+  if (window && window[0]) snprintf(win, sizeof win, ",\"windowId\":\"%s\"", window);
+  if (audio && es_cur.codec == 1) {
+    snprintf(aud, sizeof aud, ",\"audio\":\"AAC\"");
+    snprintf(info, sizeof info, "%s", es_cur.info);
+  } else if (audio) {
+    snprintf(aud, sizeof aud, ",\"audio\":\"PCM\"");
+    snprintf(info, sizeof info, ",\"pcmInfo\":{\"channelMode\":\"stereo\",\"format\":\"S16LE\",\"sampleRate\":%.2f,"
+             "\"bitsPerSample\":16,\"layout\":\"interleaved\"}", o->audio_rate / 1000.0);
+  }
+  snprintf(msg, n,
+    "{\"args\":[{\"mediaTransportType\":\"BUFFERSTREAM\",\"option\":{\"appId\":\"%s\"%s,"
+    "\"externalStreamingInfo\":{\"contents\":{\"codec\":{\"video\":\"%s\"%s},"
+    "\"esInfo\":{\"pauseAtDecodeTime\":%s,\"ptsToDecode\":0,\"seperatedPTS\":true},\"format\":\"RAW\",\"provider\":\"Chrome\"%s},"
+    "\"streamQualityInfo\":true,\"audioSync\":%s,\"streamQualityInfoCorruptedFrame\":true,\"streamQualityInfoNonFlushable\":true,"
+    "\"restartStreaming\":false,\"bufferingCtrInfo\":{\"bufferMaxLevel\":0,\"bufferMinLevel\":0,\"preBufferByte\":0,"
+    "\"qBufferLevelAudio\":0,\"qBufferLevelVideo\":0,\"srcBufferLevelAudio\":{\"minimum\":1,\"maximum\":1048576},"
+    "\"srcBufferLevelVideo\":{\"minimum\":1,\"maximum\":8388608}}},"
+    "\"needAudio\":false,\"queryPosition\":false,"
+    "\"adaptiveStreaming\":{\"audioOnly\":false,\"maxWidth\":%d,\"maxHeight\":%d,\"maxFrameRate\":60}}}]}",
+    app_id, win, codec, aud, nopause ? "false" : "true", info, audio ? "true" : "false", w, h);
+}
+
 // Opens a stream on the direct player. 0: it could not (the caller falls back to NDL).
 static int sf_open(const struct cn_open *o, const char *window) {
   static const char *names[] = { NULL, "H264", "H265", "VP9", "AV1" };  // cn_open codec (patch 0023 NdlCodec)
@@ -646,34 +694,20 @@ static int sf_open(const struct cn_open *o, const char *window) {
     }
   }
   sf_events_logged = 0; sf_feeds_logged = 0; sf_fed = 0; sf_ready = 0; sf_acb_playing = 0; sf_played = 0;
-  sf_audio = o->audio_rate > 0;
+  sf_audio = o->audio_rate > 0 && !o_es_silent;
   pthread_mutex_lock(&sf_mu); sf_api = api; sf_acb = acb; pthread_mutex_unlock(&sf_mu);
   sf.fg(api);
   const char *mid = sf.media_id(api);
   if (acb) sf.acb_media_id(acb, mid ? mid : "");
-  int w = o->width > 1920 ? o->width : 1920, h = o->height > 1080 ? o->height : 1080;  // see smp_buffer_payload
-  char win[160] = "", aud[48] = "", pcm[200] = "";
-  if (window && window[0]) snprintf(win, sizeof win, ",\"windowId\":\"%s\"", window);
-  if (sf_audio) {
-    snprintf(aud, sizeof aud, ",\"audio\":\"PCM\"");
-    snprintf(pcm, sizeof pcm, ",\"pcmInfo\":{\"channelMode\":\"stereo\",\"format\":\"S16LE\",\"sampleRate\":%.2f,"
-             "\"bitsPerSample\":16,\"layout\":\"interleaved\"}", o->audio_rate / 1000.0);
-  }
-  char msg[2048];
-  snprintf(msg, sizeof msg,
-    "{\"args\":[{\"mediaTransportType\":\"BUFFERSTREAM\",\"option\":{\"appId\":\"%s\"%s,"
-    "\"externalStreamingInfo\":{\"contents\":{\"codec\":{\"video\":\"%s\"%s},"
-    "\"esInfo\":{\"pauseAtDecodeTime\":%s,\"ptsToDecode\":0,\"seperatedPTS\":true},\"format\":\"RAW\",\"provider\":\"Chrome\"%s},"
-    "\"streamQualityInfo\":true,\"audioSync\":%s,\"streamQualityInfoCorruptedFrame\":true,\"streamQualityInfoNonFlushable\":true,"
-    "\"restartStreaming\":false,\"bufferingCtrInfo\":{\"bufferMaxLevel\":0,\"bufferMinLevel\":0,\"preBufferByte\":0,"
-    "\"qBufferLevelAudio\":0,\"qBufferLevelVideo\":0,\"srcBufferLevelAudio\":{\"minimum\":1,\"maximum\":1048576},"
-    "\"srcBufferLevelVideo\":{\"minimum\":1,\"maximum\":8388608}}},"
-    "\"needAudio\":false,\"queryPosition\":false,"
-    "\"adaptiveStreaming\":{\"audioOnly\":false,\"maxWidth\":%d,\"maxHeight\":%d,\"maxFrameRate\":60}}}]}",
-    app_id, win, codec, aud, sf_opt_nopause ? "false" : "true", pcm, sf_audio ? "true" : "false", w, h);
+  char msg[3072];
+  sf_load_message(msg, sizeof msg, o, codec, window, sf_audio, sf_opt_nopause);
   L("direct player (%s): load %s", sf_mode == SF_ACB ? "ACB" : "window", msg);
+  CRUMB("StarfishMediaAPIs::Load (direct player)");
   _Bool r = sf.load(api, msg, sf_event);
+  CRUMB(NULL);
   L("direct player: load = %d, media id %s", r, mid ? mid : "?");
+  // compressed audio: setVolume goes to this player object (es_apply_volume)
+  if (r && sf_audio && es_cur.codec == 1) es_obj = api;
   if (!r) {
     pthread_mutex_lock(&sf_mu); sf_api = NULL; sf_acb = 0; pthread_mutex_unlock(&sf_mu);
     if (acb) sf.acb_destroy(acb);
@@ -704,6 +738,14 @@ static void sf_send(int video, const void *p, unsigned int n, long long pts_ms) 
   for (int i = 0; strstr(res, "BufferFull") && i < 400; i++) { usleep(5000); sf_call_feed(api, json, res, sizeof res); }
   int ok = strstr(res, "Ok") != NULL;
   if (sf_feeds_logged < 6 || (!ok && sf_feeds_logged < 30)) { sf_feeds_logged++; L("direct player: feed %s -> %s", json, res); }
+  if (!video && es_obj && es_obj == api) {  // compressed audio (patch 0073)
+    es_afeeds++;
+    if (es_afeeds <= 3) L("direct audio feed %ld: %s -> %s", es_afeeds, json, res);
+    // a volume set before the player finished loading may be lost: set it again once "load completed" came, and
+    // early on (muted previews)
+    if (sf_ready && !es_vol_ready) { es_vol_ready = 1; if (es_vol != 100) es_apply_volume("after load"); }
+    else if (es_vol != 100 && (es_afeeds == 1 || es_afeeds == 10 || es_afeeds == 50 || es_afeeds == 200)) es_apply_volume("again");
+  }
   if (ok && video) sf_fed++;
   if (ok && video && sf_acb && sf_ready && !sf_acb_playing) {
     sf_acb_playing = 1;
@@ -744,7 +786,7 @@ static void sf_close(const char *why) {
 
 static void stream_close(const char *why) {
   // compressed audio state belongs to the stream; NDL frees its player object at unload
-  smp_self = NULL; es_rewritten = 0; o_es_silent = 0; memset(&es_cur, 0, sizeof es_cur);
+  smp_self = NULL; es_obj = NULL; es_rewritten = 0; o_es_silent = 0; es_vol_ready = 0; memset(&es_cur, 0, sizeof es_cur);
   if (sf_api) { sf_close(why); loaded = 0; cur_owner = -1; memset(cur_token, 0, sizeof cur_token); return; }
   if (ndl_mode == 1) {
     if (old_aopen) { int r = ndl1_aclose(); L("audio close (%s) = %d", why, r); old_aopen = 0; }
@@ -825,12 +867,23 @@ static void stream_open_old(int fd, const struct cn_open *o) {
   L("old NDL API: open H.264 %dx%d audio=%d, area %d,%d %dx%d", o->width, o->height, o->audio_rate, x, y, w, h);
   vframes = 0;
   loaded = 1; cur_owner = fd; memcpy(cur_token, o->token, sizeof cur_token);
-  if (!o->audio_rate) cur_rate = 0;  // video only: we feed silence
+  if (!o->audio_rate || o_es_silent) cur_rate = 0;  // video only (or compressed audio dropped): we feed silence
   src_w = o->width; src_h = o->height;
 }
 static void stream_open(int fd, const struct cn_open *o) {
   stream_close("reopen");
   if (!ndl_ok) return;
+  // compressed audio: the AUDIOCFG the renderer sent just before this OPEN (sf_load_message / cn_smp_load put it in
+  // the load message)
+  if (es_cfg.codec && o->audio_rate && !memcmp(es_cfg.token, o->token, sizeof o->token)) es_cur = es_cfg;
+  es_afeeds = 0; es_vol = 100;  // the renderer sends VOLUME right after its OPEN
+  if (es_cur.codec && !(es_codecs & 1 << es_cur.codec)) {
+    // a codec this launcher didn't offer (the renderer reads the same CN_MEDIA_ES_AUDIO, so it shouldn't happen):
+    // LG's player would get compressed bytes as PCM. Play the stream without sound instead.
+    L("compressed audio: codec %d not offered here, stream plays without sound", es_cur.codec);
+    memset(&es_cur, 0, sizeof es_cur);
+    o_es_silent = 1;
+  }
   if (sf_mode != SF_OFF && !sf_bad) {
     const char *wid = NULL;
     if (sf_mode == SF_WINDOW) { wid = chrome_window_id; if (!wid[0]) { if (!wayland_up()) return; wid = window_id; } }
@@ -855,7 +908,13 @@ static void stream_open(int fd, const struct cn_open *o) {
     if (write(fd, &h, sizeof h) != sizeof h) L("nohw to renderer failed");
     return;
   }
-  if (ndl_mode == 1) { stream_open_old(fd, o); return; }
+  if (ndl_mode == 1) {
+    // NDL API 1 takes PCM only: compressed audio from the renderer is dropped and silence fed (as for a stream
+    // without audio). Only when the direct player failed with esaudio=on.
+    if (es_cur.codec) { L("compressed audio: the direct player failed, NDL API 1 plays this stream without sound"); o_es_silent = 1; }
+    stream_open_old(fd, o);
+    return;
+  }
   const char *wid = chrome_window_id;
   if (!wid[0]) { if (!wayland_up()) return; wid = window_id; }
   CRUMB("NDL_DirectMediaSetWindowId");
@@ -872,9 +931,6 @@ static void stream_open(int fd, const struct cn_open *o) {
   info.audio.pcm.type = 1; info.audio.pcm.format = "S16LE"; info.audio.pcm.layout = "interleaved";
   info.audio.pcm.channelMode = "stereo"; info.audio.pcm.sampleRate = 1;
   for (unsigned i = 0; i < sizeof rates / sizeof rates[0]; i++) if (rates[i][0] == cur_rate) info.audio.pcm.sampleRate = rates[i][1];
-  // compressed audio: the AUDIOCFG the renderer sent just before this OPEN; cn_smp_load puts it in the load message
-  if (es_cfg.codec && o->audio_rate && !memcmp(es_cfg.token, o->token, sizeof o->token)) es_cur = es_cfg;
-  es_afeeds = 0; es_vol = 100;  // the renderer sends VOLUME right after its OPEN
   CRUMB("NDL_DirectMediaLoad");
   int r3 = ndl_load(&info, load_cb);
   CRUMB(NULL);
@@ -911,8 +967,8 @@ static void on_msg(int fd, uint32_t type, unsigned char *p, uint32_t len) {
   case CN_VIDEO: case CN_AUDIO: {
     if (!loaded || fd != cur_owner || len < 8) break;
     long long pts; memcpy(&pts, p, 8);
+    if (type == CN_AUDIO && o_es_silent) break;  // compressed audio this stream's player can't take
     if (sf_api) { sf_send(type == CN_VIDEO, p + 8, len - 8, pts); break; }
-    if (type == CN_AUDIO && o_es_silent) break;  // compressed audio NDL's game player can't take
     if (ndl_mode == 1) {  // API 1: no pts, and a failed call ends the session's hardware video (old_fail)
       if (old_play(fd, type == CN_VIDEO, p + 8, len - 8, pts) && type == CN_VIDEO && !cur_rate)
         old_play(fd, 0, silence, sizeof silence, pts);
@@ -1532,7 +1588,8 @@ int main(int argc, char **argv) {
   // troubleshooting options: /tmp/<appid>/media.opts, words: nohw (no hardware video), gpu=on|off (run.sh),
   // gpuprobe / nogpuprobe (GPU report), noss (no screen saver guard), smp=game (NDL's game-streaming player), smp=ndl
   // (webOS 4: NDL API 1 instead of the direct player), smp=direct (webOS 5+: the direct player), webgpu=on, omnibox=lite (run.sh),
-  // esaudio=off (PCM audio, as before 1.1.8) or esaudio=aac (compressed audio for AAC only, Opus as PCM)
+  // esaudio=off (PCM audio, as before 1.1.8) or esaudio=aac (compressed audio for AAC only, Opus as PCM);
+  // webOS 4: esaudio=on (AAC to LG's decoder through the direct player, Opus as PCM; off by default until tested)
   char opts[256] = {0}, optp[700]; snprintf(optp, sizeof optp, "%s/media.opts", tdir);
   // the whole file (run.sh reads its options from any line), newlines shown as spaces in the log
   FILE *of = fopen(optp, "r");
@@ -1572,7 +1629,7 @@ int main(int argc, char **argv) {
     // patch 0073: LG's buffered player plays each block at its time, so the renderer sends audio further ahead
     // (CN_MEDIA_BUFFERED); compressed audio only on BUFFERSTREAM through NDL
     if (sf_mode == SF_OFF) es_setup(opts);
-    else L("compressed audio: off (direct player)");
+    else es_setup_direct(opts);
     int buffered = sf_mode != SF_OFF || (ndl_mode == 2 && smp_buffer && smp_has_feed());
     if (buffered) setenv("CN_MEDIA_BUFFERED", "1", 1);
     L("buffered player: %s", buffered ? "yes, audio lead 500 ms" : "no (NDL's game player)");
