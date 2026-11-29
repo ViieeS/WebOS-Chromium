@@ -76,6 +76,7 @@ Close and reopen the browser to apply them. A TV restart clears them.
 | `js=lite` | Lite mode on, whatever TV Tools is set to: both the lighter pages and the slower, smaller JavaScript. |
 | `js=full` | Lite mode off, whatever TV Tools is set to. |
 | `smp=ndl` | webOS 4 only: hardware video through LG's older NDL player instead of the buffered player (1.1.0 and older). |
+| `esaudio=off` | webOS 5 and newer: a video's AAC or Opus sound is decoded by the browser and sent to the TV as PCM, as in 1.1.7 and older, instead of going to the TV's own decoder. `esaudio=aac` does this for Opus only. |
 | `omnibox=lite` | A lighter address bar for the remote: 5 suggestions, fewer suggestion sources, and suggestions only after a short pause in typing. On an LG C1 it reacts in about 90 ms instead of 160 ms. |
 
 For example: `echo js=full >> /tmp/io.github.sarahahzub.chromium/media.opts`
@@ -136,6 +137,16 @@ Reported working by testers:
 
 How fast it is depends a lot on the model. If you try it on another TV, please report it with the TV compatibility
 issue template, whether it works or not.
+
+## New in 1.1.8
+
+- Gamepads work on web pages (USB and Bluetooth pads, for example in browser games and cloud gaming sites). While a
+  page uses the pad, webOS 8.3 and newer no longer turn its buttons into remote keys as well.
+- Sound in hardware-played videos no longer stutters or repeats short pieces on some TVs (#37). On webOS 5 and newer
+  the TV's own decoder now plays AAC and Opus sound, as LG's own browser does.
+- Settings > On startup > "Continue where you left off" now works: the browser reopens your tabs from last time
+  (#42). By default each start still opens just the New Tab page.
+- TV Tools settings such as Lite mode now stay after more than one start (thanks [@ViieeS](https://github.com/ViieeS), #41).
 
 ## New in 1.1.6
 
