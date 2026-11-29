@@ -138,10 +138,10 @@ Reported working by testers:
 How fast it is depends a lot on the model. If you try it on another TV, please report it with the TV compatibility
 issue template, whether it works or not.
 
-## New in 1.1.8
+## New in 1.1.9
 
-- Gamepads work on web pages (USB and Bluetooth pads, for example in browser games and cloud gaming sites). While a
-  page uses the pad, webOS 8.3 and newer no longer turn its buttons into remote keys as well.
+- Gamepads work on web pages on webOS 5 and newer (USB and Bluetooth pads, for example in browser games and cloud
+  gaming sites). While a page uses the pad, webOS 8.3 and newer no longer turn its buttons into remote keys as well.
 - Sound in hardware-played videos no longer stutters or repeats short pieces on some TVs (#37). On webOS 5 and newer
   the TV's own decoder now plays AAC and Opus sound, as LG's own browser does.
 - Settings > On startup > "Continue where you left off" now works: the browser reopens your tabs from last time
