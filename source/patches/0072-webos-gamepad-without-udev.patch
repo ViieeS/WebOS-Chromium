@@ -1,0 +1,522 @@
+# why: Gamepads never reached pages (navigator.getGamepads() empty). Chromium finds them through udev, and webOS's
+# Developer Mode jail has no udev data ("Failed to begin udev enumeration" in browser.log; webosbrew's gamepad notes:
+# no sysfs for jailed apps, SDL's webOS port polls /dev/input instead). On webOS the Linux fetcher now reads
+# /proc/bus/input/devices at start and every 3 s while pages read gamepads: devices with a js node and joystick or
+# gamepad buttons (BTN_JOYSTICK..BTN_THUMBR, udev's ID_INPUT_JOYSTICK test), not LG's remotes ("LGE ... RCU",
+# 0x9998/0x9999), are opened with their name and ids from that file. Also from webOS 8.3 the TV turns pad input into
+# navigation keys unless the window sets cloudgame_active (as SDL's webOS port does): BrowserView sets it while pages
+# read gamepads (GamepadProvider pause / resume), so a pad still moves around the browser otherwise. Logged as
+# "cn-gamepad:" in browser.log.
+diff --git a/src/chrome/browser/ui/BUILD.gn b/src/chrome/browser/ui/BUILD.gn
+index 505d0b8..c50c392 100644
+--- a/src/chrome/browser/ui/BUILD.gn
++++ b/src/chrome/browser/ui/BUILD.gn
+@@ -5584,6 +5584,9 @@ static_library("ui") {
+ 
+   if (use_udev) {
+     deps += [ "//device/udev_linux" ]
++    # chromium-native (patch 0072): BrowserView sets webOS's cloudgame_active
++    # window property while pages read gamepads.
++    deps += [ "//device/gamepad" ]
+   }
+ 
+   if (enable_offline_pages) {
+diff --git a/src/chrome/browser/ui/views/frame/browser_view.cc b/src/chrome/browser/ui/views/frame/browser_view.cc
+index acbc73e..bf83a8f 100644
+--- a/src/chrome/browser/ui/views/frame/browser_view.cc
++++ b/src/chrome/browser/ui/views/frame/browser_view.cc
+@@ -406,6 +406,17 @@
+ #include "ui/aura/window_observer.h"
+ #include "ui/events/event_handler.h"
+ #include "ui/aura/window_tree_host.h"
++#if defined(OS_WEBOS)
++#include <set>
++
++#include "base/logging.h"
++#include "base/no_destructor.h"
++#include "base/task/bind_post_task.h"
++#include "base/task/sequenced_task_runner.h"
++#include "device/gamepad/gamepad_platform_data_fetcher_linux.h"
++#include "ui/aura/window_tree_host_platform.h"
++#include "ui/platform_window/platform_window.h"
++#endif
+ #endif
+ 
+ #if BUILDFLAG(IS_WIN)
+@@ -1630,7 +1641,52 @@ bool BrowserView::HandleTvRemoteKey(ui::KeyEvent* event) {
+   }
+ }
+ 
++#if defined(OS_WEBOS)
++namespace {
++
++// chromium-native (patch 0072): from webOS 8.3 the TV turns gamepad input into
++// navigation and volume keys unless the window sets cloudgame_active (as SDL's
++// webOS port does). Set while pages read gamepads, so a pad still moves around
++// the browser otherwise, and a game does not get every button twice.
++std::set<BrowserView*>& WebosBrowserViews() {
++  static base::NoDestructor<std::set<BrowserView*>> views;
++  return *views;
++}
++bool g_webos_gamepad_in_use = false;
++
++void WebosSetCloudgameActive(BrowserView* view, bool active) {
++  views::Widget* widget = view->GetWidget();
++  aura::WindowTreeHost* host =
++      widget && widget->GetNativeWindow() ? widget->GetNativeWindow()->GetHost()
++                                          : nullptr;
++  if (!host) {
++    return;
++  }
++  ui::PlatformWindow* window =
++      static_cast<aura::WindowTreeHostPlatform*>(host)->platform_window();
++  if (window) {
++    window->SetWindowProperty("cloudgame_active", active ? "true" : "false");
++  }
++}
++
++void WebosOnGamepadInUse(bool in_use) {
++  if (in_use == g_webos_gamepad_in_use) {
++    return;
++  }
++  g_webos_gamepad_in_use = in_use;
++  LOG(WARNING) << "cn-gamepad: cloudgame_active " << (in_use ? "true" : "false");
++  for (BrowserView* view : WebosBrowserViews()) {
++    WebosSetCloudgameActive(view, in_use);
++  }
++}
++
++}  // namespace
++#endif  // defined(OS_WEBOS)
++
+ BrowserView::~BrowserView() {
++#if defined(OS_WEBOS)
++  WebosBrowserViews().erase(this);
++#endif
+   tv_remote_key_handler_.reset();
+   // Remove the layout manager to avoid dangling. This needs to be earlier than
+   // other cleanups that destroy views referenced in the layout manager.
+@@ -5391,6 +5447,21 @@ void BrowserView::AddedToWidget() {
+ 
+   views::ClientView::AddedToWidget();
+ 
++#if defined(OS_WEBOS)
++  // chromium-native (patch 0072): see WebosOnGamepadInUse.
++  WebosBrowserViews().insert(this);
++  static bool webos_gamepad_hook = false;
++  if (!webos_gamepad_hook) {
++    webos_gamepad_hook = true;
++    device::GamepadPlatformDataFetcherLinux::SetWebosGamepadInUseCallback(
++        base::BindPostTask(base::SequencedTaskRunner::GetCurrentDefault(),
++                           base::BindRepeating(&WebosOnGamepadInUse)));
++  }
++  if (g_webos_gamepad_in_use) {
++    WebosSetCloudgameActive(this, true);
++  }
++#endif
++
+ #if BUILDFLAG(IS_WIN)
+   // Register for screen capture exclusion updates. This is specific to
+   // Document PiP windows, which are fully-fledged BrowserViews.
+diff --git a/src/device/gamepad/gamepad_device_linux.cc b/src/device/gamepad/gamepad_device_linux.cc
+index 9803654..85dcfa4 100644
+--- a/src/device/gamepad/gamepad_device_linux.cc
++++ b/src/device/gamepad/gamepad_device_linux.cc
+@@ -532,6 +532,36 @@ bool GamepadDeviceLinux::OpenJoydevNode(const UdevGamepadLinux& pad_info,
+   return true;
+ }
+ 
++#if defined(OS_WEBOS)
++bool GamepadDeviceLinux::OpenJoydevNodeWebos(const UdevGamepadLinux& pad_info,
++                                             const std::string& name,
++                                             uint16_t vendor_id,
++                                             uint16_t product_id,
++                                             uint16_t version,
++                                             bool xpad) {
++  DCHECK(polling_runner_->RunsTasksInCurrentSequence());
++  DCHECK(pad_info.type == UdevGamepadLinux::Type::JOYDEV);
++  DCHECK(pad_info.syspath_prefix == syspath_prefix_);
++
++  CloseJoydevNode();
++  joydev_fd_ =
++      base::ScopedFD(open(pad_info.path.c_str(), O_RDONLY | O_NONBLOCK));
++  if (!joydev_fd_.is_valid())
++    return false;
++
++  joydev_index_ = pad_info.index;
++  vendor_id_ = vendor_id;
++  product_id_ = product_id;
++  hid_specification_version_ = version;  // input_id.version = sysfs id/version
++  version_number_ = 0;
++  name_ = name;
++  gamepad_id_ =
++      GamepadIdList::Get().GetGamepadId(name_, vendor_id_, product_id_);
++  driver_ = xpad ? kGamepadDriverXpad : kGamepadDriverUnknown;
++  return true;
++}
++#endif  // defined(OS_WEBOS)
++
+ void GamepadDeviceLinux::CloseJoydevNode() {
+   DCHECK(polling_runner_->RunsTasksInCurrentSequence());
+   joydev_fd_.reset();
+diff --git a/src/device/gamepad/gamepad_device_linux.h b/src/device/gamepad/gamepad_device_linux.h
+index ecd0fe3..8a52cab 100644
+--- a/src/device/gamepad/gamepad_device_linux.h
++++ b/src/device/gamepad/gamepad_device_linux.h
+@@ -78,6 +78,16 @@ class GamepadDeviceLinux final : public AbstractHapticGamepad {
+ 
+   // Opens the joydev device node and queries device info.
+   bool OpenJoydevNode(const UdevGamepadLinux& pad_info, udev_device* device);
++#if defined(OS_WEBOS)
++  // chromium-native (patch 0072): as OpenJoydevNode, with the device's name and
++  // ids from /proc/bus/input/devices (no udev data in webOS's app jail).
++  bool OpenJoydevNodeWebos(const UdevGamepadLinux& pad_info,
++                           const std::string& name,
++                           uint16_t vendor_id,
++                           uint16_t product_id,
++                           uint16_t version,
++                           bool xpad);
++#endif
+ 
+   // Closes the joydev device node and clears device info.
+   void CloseJoydevNode();
+diff --git a/src/device/gamepad/gamepad_platform_data_fetcher_linux.cc b/src/device/gamepad/gamepad_platform_data_fetcher_linux.cc
+index a6d55e2..c93a837 100644
+--- a/src/device/gamepad/gamepad_platform_data_fetcher_linux.cc
++++ b/src/device/gamepad/gamepad_platform_data_fetcher_linux.cc
+@@ -28,6 +28,18 @@
+ #include "device/udev_linux/scoped_udev.h"
+ #include "device/udev_linux/udev.h"
+ 
++#if defined(OS_WEBOS)
++#include <errno.h>
++#include <stdio.h>
++#include <sys/utsname.h>
++
++#include "base/logging.h"
++#include "base/no_destructor.h"
++#include "base/strings/string_util.h"
++#include "base/strings/stringprintf.h"
++#include "base/synchronization/lock.h"
++#endif
++
+ namespace device {
+ 
+ namespace {
+@@ -103,6 +115,13 @@ GamepadSource GamepadPlatformDataFetcherLinux::source() {
+ }
+ 
+ void GamepadPlatformDataFetcherLinux::OnAddedToProvider() {
++#if defined(OS_WEBOS)
++  // chromium-native (patch 0072): webOS's app jail has no udev data (no sysfs
++  // for the app), so udev finds no gamepad. /proc/bus/input/devices is read
++  // instead, every 3 s while pages read gamepads (GetGamepadData), as SDL's
++  // webOS port polls /dev/input.
++  WebosScanInputDevices();
++#else
+   udev_watcher_ = UdevWatcher::StartWatching(
+       this, {{UdevWatcher::Filter(UdevGamepadLinux::kInputSubsystem, ""),
+               UdevWatcher::Filter(UdevGamepadLinux::kHidrawSubsystem, "")}});
+@@ -115,6 +134,7 @@ void GamepadPlatformDataFetcherLinux::OnAddedToProvider() {
+     return;
+   }
+   udev_watcher_->EnumerateExistingDevices();
++#endif  // defined(OS_WEBOS)
+ }
+ 
+ void GamepadPlatformDataFetcherLinux::OnDeviceAdded(
+@@ -134,6 +154,15 @@ void GamepadPlatformDataFetcherLinux::OnDeviceChanged(
+ 
+ void GamepadPlatformDataFetcherLinux::GetGamepadData(bool) {
+   TRACE_EVENT0("GAMEPAD", "GetGamepadData");
++#if defined(OS_WEBOS)
++  {
++    const base::TimeTicks now = base::TimeTicks::Now();
++    if (webos_last_scan_.is_null() || now - webos_last_scan_ >= base::Seconds(3)) {
++      webos_last_scan_ = now;
++      WebosScanInputDevices();
++    }
++  }
++#endif
+ 
+   // Update our internal state.
+   for (const auto& device : devices_) {
+@@ -378,6 +407,225 @@ void GamepadPlatformDataFetcherLinux::OnHidrawDeviceOpened(
+   pad.vibration_actuator.not_null = device->SupportsVibration();
+ }
+ 
++#if defined(OS_WEBOS)
++namespace {
++
++base::Lock& WebosCallbackLock() {
++  static base::NoDestructor<base::Lock> lock;
++  return *lock;
++}
++
++base::RepeatingCallback<void(bool)>& WebosCallback() {
++  static base::NoDestructor<base::RepeatingCallback<void(bool)>> callback;
++  return *callback;
++}
++
++// The kernel prints /proc/bus/input/devices bitmaps as words of its own long:
++// 64 bits on an aarch64 kernel, also under a 32-bit browser.
++bool WebosKernelLongIs64() {
++  struct utsname u;
++  return uname(&u) == 0 && strstr(u.machine, "64") != nullptr;
++}
++
++// A bit of a "B: KEY=" bitmap: hex words, most significant first.
++bool WebosKeyBit(const std::vector<std::string>& words, int code, int bits) {
++  const size_t word = code / bits;
++  if (word >= words.size())
++    return false;
++  uint64_t value = 0;
++  if (!base::HexStringToUInt64(words[words.size() - 1 - word], &value))
++    return false;
++  return (value >> (code % bits)) & 1;
++}
++
++}  // namespace
++
++struct GamepadPlatformDataFetcherLinux::WebosInputDevice {
++  std::string key;  // "webos:" + sysfs path, the device's identity
++  std::string name;
++  uint16_t bus = 0, vendor = 0, product = 0, version = 0;
++  int js = -1, event = -1;
++  std::vector<std::string> key_bits;
++};
++
++// static
++void GamepadPlatformDataFetcherLinux::SetWebosGamepadInUseCallback(
++    base::RepeatingCallback<void(bool)> callback) {
++  base::AutoLock lock(WebosCallbackLock());
++  WebosCallback() = std::move(callback);
++}
++
++void GamepadPlatformDataFetcherLinux::PauseHint(bool paused) {
++  base::RepeatingCallback<void(bool)> callback;
++  {
++    base::AutoLock lock(WebosCallbackLock());
++    callback = WebosCallback();
++  }
++  if (callback)
++    callback.Run(!paused);
++}
++
++void GamepadPlatformDataFetcherLinux::WebosScanInputDevices() {
++  FILE* f = fopen("/proc/bus/input/devices", "re");
++  if (!f) {
++    if (!webos_scan_logged_) {
++      webos_scan_logged_ = true;
++      LOG(WARNING) << "cn-gamepad: /proc/bus/input/devices not readable (errno "
++                   << errno << "), no gamepads";
++    }
++    return;
++  }
++  const bool long64 = WebosKernelLongIs64();
++  std::vector<WebosInputDevice> devices;
++  WebosInputDevice cur;
++  std::string phys;
++  char line[1024];
++  auto finish = [&]() {
++    if (cur.key.empty() && !phys.empty())
++      cur.key = "webos:" + phys + "/" + cur.name;
++    if (!cur.key.empty() || cur.js >= 0)
++      devices.push_back(cur);
++    cur = WebosInputDevice();
++    phys.clear();
++  };
++  while (fgets(line, sizeof(line), f)) {
++    std::string l = std::string(base::TrimWhitespaceASCII(line, base::TRIM_ALL));
++    if (l.empty()) {
++      finish();
++      continue;
++    }
++    if (base::StartsWith(l, "I: ")) {
++      unsigned bus = 0, vendor = 0, product = 0, version = 0;
++      if (sscanf(l.c_str(), "I: Bus=%x Vendor=%x Product=%x Version=%x", &bus,
++                 &vendor, &product, &version) == 4) {
++        cur.bus = bus;
++        cur.vendor = vendor;
++        cur.product = product;
++        cur.version = version;
++      }
++    } else if (base::StartsWith(l, "N: Name=")) {
++      std::string n = l.substr(8);
++      base::TrimString(n, "\"", &cur.name);
++    } else if (base::StartsWith(l, "P: Phys=")) {
++      phys = l.substr(8);
++    } else if (base::StartsWith(l, "S: Sysfs=")) {
++      cur.key = "webos:" + l.substr(9);
++    } else if (base::StartsWith(l, "H: Handlers=")) {
++      for (const auto& h : base::SplitString(l.substr(12), " ", base::TRIM_WHITESPACE,
++                                             base::SPLIT_WANT_NONEMPTY)) {
++        int n;
++        if (base::StartsWith(h, "js") && base::StringToInt(h.substr(2), &n))
++          cur.js = n;
++        else if (base::StartsWith(h, "event") && base::StringToInt(h.substr(5), &n))
++          cur.event = n;
++      }
++    } else if (base::StartsWith(l, "B: KEY=")) {
++      cur.key_bits = base::SplitString(l.substr(7), " ", base::TRIM_WHITESPACE,
++                                       base::SPLIT_WANT_NONEMPTY);
++    }
++  }
++  finish();
++  fclose(f);
++
++  std::set<std::string> now;
++  for (const auto& dev : devices) {
++    if (dev.js < 0 || dev.key.empty())
++      continue;
++    // LG's remotes and their motion/pointer parts also get js nodes: Smart
++    // Remote "LGE ... RCU" (0x9998/0x9999, webosbrew's gamepad notes), M-RCU.
++    const std::string lower = base::ToLowerASCII(dev.name);
++    if (dev.vendor == 0x9998 || dev.vendor == 0x9999 ||
++        lower.find("lge") != std::string::npos ||
++        lower.find("rcu") != std::string::npos ||
++        lower.find("smart remote") != std::string::npos)
++      continue;
++    // A joystick or gamepad has buttons from BTN_JOYSTICK (0x120) to
++    // BTN_THUMBR (0x13e); udev's ID_INPUT_JOYSTICK tests the same range.
++    bool buttons = false;
++    for (int code = 0x120; code <= 0x13e && !buttons; ++code)
++      buttons = WebosKeyBit(dev.key_bits, code, long64 ? 64 : 32);
++    if (!buttons)
++      continue;
++    if (webos_present_.count(dev.key) || WebosAddDevice(dev))
++      now.insert(dev.key);
++  }
++  for (const auto& key : webos_present_) {
++    if (!now.count(key))
++      WebosRemoveDevice(key);
++  }
++  webos_present_ = std::move(now);
++}
++
++bool GamepadPlatformDataFetcherLinux::WebosAddDevice(const WebosInputDevice& dev) {
++  const std::string js_path = "/dev/input/js" + base::NumberToString(dev.js);
++  UdevGamepadLinux js_info(UdevGamepadLinux::Type::JOYDEV, dev.js, js_path,
++                           dev.key);
++  GamepadDeviceLinux* device = GetOrCreateMatchingDevice(js_info);
++  if (!device)
++    return false;
++  // xpad (the kernel's Xbox driver) needs its own button order; udev would
++  // name the driver, /proc does not. Microsoft pads on USB use it.
++  const bool xpad = dev.bus == 0x03 && dev.vendor == 0x045e;
++  if (!device->OpenJoydevNodeWebos(js_info, dev.name, dev.vendor, dev.product,
++                                   dev.version, xpad)) {
++    if (webos_failed_logged_.insert(dev.key).second) {
++      LOG(WARNING) << "cn-gamepad: cannot open " << js_path << " for \""
++                   << dev.name << "\" (errno " << errno << ")";
++    }
++    if (device->IsEmpty())
++      RemoveDevice(device);
++    return false;
++  }
++  if (GamepadIsExcluded(dev.vendor, dev.product)) {
++    device->CloseJoydevNode();
++    RemoveDevice(device);
++    return false;
++  }
++  const GamepadId gamepad_id =
++      GamepadIdList::Get().GetGamepadId(dev.name, dev.vendor, dev.product);
++  const bool is_recognized = gamepad_id != GamepadId::kUnknownGamepad;
++  PadState* state = GetPadState(dev.js, is_recognized);
++  if (!state) {
++    device->CloseJoydevNode();
++    RemoveDevice(device);
++    return false;
++  }
++  if (dev.event >= 0) {
++    UdevGamepadLinux ev_info(UdevGamepadLinux::Type::EVDEV, dev.event,
++                             "/dev/input/event" + base::NumberToString(dev.event),
++                             dev.key);
++    device->OpenEvdevNode(ev_info);  // rumble and the special keys only
++  }
++  state->mapper = device->GetMappingFunction();
++  Gamepad& pad = state->data;
++  UpdateGamepadStrings(dev.name, dev.vendor, dev.product,
++                       state->mapper != nullptr, pad);
++  pad.vibration_actuator.type = GamepadHapticActuatorType::kDualRumble;
++  pad.vibration_actuator.not_null = device->SupportsVibration();
++  pad.connected = true;
++  LOG(WARNING) << "cn-gamepad: connected \"" << dev.name << "\" "
++               << base::StringPrintf("%04x:%04x", dev.vendor, dev.product)
++               << " js" << dev.js << " event" << dev.event
++               << (state->mapper ? ", standard mapping" : ", no mapping");
++  return true;
++}
++
++void GamepadPlatformDataFetcherLinux::WebosRemoveDevice(const std::string& key) {
++  UdevGamepadLinux probe(UdevGamepadLinux::Type::JOYDEV, -1, "", key);
++  for (auto it = devices_.begin(); it != devices_.end(); ++it) {
++    GamepadDeviceLinux* device = it->get();
++    if (device->IsSameDevice(probe)) {
++      LOG(WARNING) << "cn-gamepad: disconnected \"" << device->GetName()
++                   << "\" js" << device->GetJoydevIndex();
++      device->CloseEvdevNode();
++      device->CloseJoydevNode();
++      RemoveDevice(device);
++      return;
++    }
++  }
++}
++#endif  // defined(OS_WEBOS)
++
+ void GamepadPlatformDataFetcherLinux::ReadDeviceData(size_t index) {
+   GamepadDeviceLinux* device = GetDeviceWithJoydevIndex(index);
+   if (!device)
+diff --git a/src/device/gamepad/gamepad_platform_data_fetcher_linux.h b/src/device/gamepad/gamepad_platform_data_fetcher_linux.h
+index 0187a3b..db6acac 100644
+--- a/src/device/gamepad/gamepad_platform_data_fetcher_linux.h
++++ b/src/device/gamepad/gamepad_platform_data_fetcher_linux.h
+@@ -13,6 +13,13 @@
+ #include "base/compiler_specific.h"
+ #include "base/task/sequenced_task_runner.h"
+ #include "device/gamepad/gamepad_data_fetcher.h"
++#if defined(OS_WEBOS)
++#include <set>
++#include <string>
++
++#include "base/functional/callback.h"
++#include "base/time/time.h"
++#endif
+ #include "device/gamepad/gamepad_device_linux.h"
+ #include "device/gamepad/public/cpp/gamepads.h"
+ #include "device/gamepad/udev_gamepad_linux.h"
+@@ -67,6 +74,17 @@ class DEVICE_GAMEPAD_EXPORT GamepadPlatformDataFetcherLinux
+       mojom::GamepadHapticsManager::ResetVibrationActuatorCallback,
+       scoped_refptr<base::SequencedTaskRunner>) override;
+ 
++#if defined(OS_WEBOS)
++  // chromium-native (patch 0072): called with true when pages start reading
++  // gamepads and false when they stop (GamepadProvider resumes / pauses
++  // polling), on the polling thread. The browser window sets webOS's
++  // cloudgame_active window property from it (webOS 8.3+ otherwise turns pad
++  // input into navigation keys as well).
++  static void SetWebosGamepadInUseCallback(
++      base::RepeatingCallback<void(bool)> callback);
++  void PauseHint(bool paused) override;
++#endif
++
+  private:
+   void OnAddedToProvider() override;
+ 
+@@ -75,6 +93,16 @@ class DEVICE_GAMEPAD_EXPORT GamepadPlatformDataFetcherLinux
+   void RefreshEvdevDevice(udev_device* dev, const UdevGamepadLinux& pad_info);
+   void RefreshHidrawDevice(udev_device* dev, const UdevGamepadLinux& pad_info);
+   void ReadDeviceData(size_t index);
++#if defined(OS_WEBOS)
++  struct WebosInputDevice;
++  void WebosScanInputDevices();
++  bool WebosAddDevice(const WebosInputDevice& dev);
++  void WebosRemoveDevice(const std::string& key);
++  base::TimeTicks webos_last_scan_;
++  std::set<std::string> webos_present_;
++  std::set<std::string> webos_failed_logged_;
++  bool webos_scan_logged_ = false;
++#endif
+ 
+   void OnHidrawDeviceOpened(GamepadDeviceLinux* device);
+ 
