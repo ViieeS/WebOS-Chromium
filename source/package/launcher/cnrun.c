@@ -9,7 +9,8 @@
 // Protocol on the Unix stream socket $CN_MEDIA_SOCK (one message = cn_hdr + payload, host byte order):
 //   OPEN  (renderer)  cn_open: codec, size, audio rate        -> unload old stream, load new one
 //   VIDEO (renderer)  int64 pts_ms + one access unit          -> NDL_DirectVideoPlay
-//   AUDIO (renderer)  int64 pts_ms + S16LE stereo PCM         -> NDL_DirectAudioPlay
+//   AUDIO (renderer)  int64 pts_ms + S16LE stereo PCM, or one AAC/Opus frame after AUDIOCFG -> NDL_DirectAudioPlay
+//   AUDIOCFG, VOLUME (renderer) compressed audio, see cn_audiocfg below
 //   CLOSE (renderer)  token                                    -> unload if it is the current stream
 //   GEOM  (viz)       token + video rect in window pixels      -> place the video plane (own exported window)
 //   WINID (browser)   window id Chrome exported from its own window surface -> used for SetWindowId; LSM shows
@@ -45,9 +46,16 @@
 #include <wayland-client.h>
 #include "webos-foreign-client-protocol.h"
 
-enum { CN_OPEN = 1, CN_VIDEO = 2, CN_AUDIO = 3, CN_CLOSE = 4, CN_GEOM = 5, CN_SRC = 6, CN_WINID = 7, CN_VSIZE = 8, CN_NOHW = 9 };
+enum { CN_OPEN = 1, CN_VIDEO = 2, CN_AUDIO = 3, CN_CLOSE = 4, CN_GEOM = 5, CN_SRC = 6, CN_WINID = 7, CN_VSIZE = 8, CN_NOHW = 9,
+       CN_AUDIOCFG = 10, CN_VOLUME = 11 };
 struct cn_hdr { uint32_t type, len; };
 struct cn_open { uint64_t token[2]; int32_t codec, width, height, audio_rate, audio_channels; };
+// Compressed audio (patch 0073), only offered when $CN_MEDIA_ES_AUDIO is set (es_setup):
+//   AUDIOCFG (renderer, before its OPEN) cn_audiocfg + codec header: codec 1 AAC (each AUDIO block one frame with
+//            its ADTS header), 2 Opus (one packet; header = OpusHead). LG's buffered player decodes it.
+//   VOLUME   (renderer) token + float 0..1, the page's volume: PCM was scaled in the renderer, compressed audio can't
+//            be, so LG's player gets it (StarfishMediaAPIs::setVolume).
+struct cn_audiocfg { uint64_t token[2]; int32_t codec, rate, channels, object_type; uint32_t header_len; };
 struct cn_geom { uint64_t token[2]; int32_t x, y, w, h; };
 
 typedef struct {
@@ -147,6 +155,82 @@ __attribute__((visibility("default"))) _Bool cn_smp_load(void *self, const char 
 // with BUFFERSTREAM the same clips play smoothly (owner's TV, 2026-11-22). webOS 4 (NDL API 1) never gets here.
 static int smp_buffer, smp_feeds_logged;
 static long long smp_pts_scale = 1;
+static void *smp_self;  // NDL's player object while the current stream runs on BUFFERSTREAM (for setVolume)
+
+// ---- compressed audio (patch 0073) ----
+// Since 1.1.8 the renderer can send AAC and Opus as they are, and LG's buffered player decodes them, as LG's own web
+// runtime does for <video>. Before, the renderer decoded to PCM and sent it on a 150 ms lead with timestamps from
+// the wall clock; #37 heard short repeats there. Only on BUFFERSTREAM (webOS 5+, cn_smp_load below, the default):
+// NDL's game player takes only PCM, and webOS 4's ACB path keeps PCM. The load message's audio part follows the
+// form SS4S sends (mariotaku/ss4s modules/webos/smp/src/smp_player.c, LGPL-3.0; only the JSON keys are taken):
+// "AAC" + aacInfo {channels, format "adts", frequency (kHz), profile}, "OPUS" + opusInfo {channels, sampleRate
+// (kHz), streamHeader (OpusHead, base64)}. media.opts "esaudio=off": PCM as before; "esaudio=aac": AAC only.
+static int es_ok;  // the launcher offers compressed audio (CN_MEDIA_ES_AUDIO set)
+static struct { uint64_t token[2]; int codec; char info[512]; } es_cfg, es_cur;  // last AUDIOCFG; the current stream's
+static int es_rewritten;  // the current stream's load went to BUFFERSTREAM with es_cur's codec
+static int es_vol = 100;  // the page's volume for LG's player, 0..100
+static int o_es_silent;   // compressed audio came but the load stayed on NDL's game player: audio is dropped
+static long es_afeeds;
+static _Bool (*smp_setvol)(void *, const char *);
+static void b64(const unsigned char *in, size_t n, char *out, size_t outn) {
+  static const char t[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  size_t o = 0;
+  for (size_t i = 0; i < n && o + 5 < outn; i += 3) {
+    unsigned v = in[i] << 16 | (i + 1 < n ? in[i + 1] << 8 : 0) | (i + 2 < n ? in[i + 2] : 0);
+    out[o++] = t[v >> 18 & 63]; out[o++] = t[v >> 12 & 63];
+    out[o++] = i + 1 < n ? t[v >> 6 & 63] : '=';
+    out[o++] = i + 2 < n ? t[v & 63] : '=';
+  }
+  out[o] = 0;
+}
+static void es_audiocfg(const unsigned char *p, uint32_t len) {
+  struct cn_audiocfg c;
+  if (!es_ok || len < sizeof c) return;
+  memcpy(&c, p, sizeof c);
+  const unsigned char *hdr = p + sizeof c;
+  uint32_t hl = c.header_len <= len - sizeof c ? c.header_len : 0;
+  memset(&es_cfg, 0, sizeof es_cfg);
+  if (c.channels < 1 || c.channels > 8 || c.rate < 8000 || c.rate > 96000) { L("audio cfg refused: %d ch %d Hz", c.channels, c.rate); return; }
+  memcpy(es_cfg.token, c.token, sizeof es_cfg.token);
+  if (c.codec == 1) {
+    snprintf(es_cfg.info, sizeof es_cfg.info, ",\"aacInfo\":{\"channels\":%d,\"format\":\"adts\",\"frequency\":%d,"
+             "\"profile\":%d}", c.channels, c.rate / 1000, c.object_type);
+  } else if (c.codec == 2) {
+    char h64[200] = "";
+    // OpusHead from WebM's CodecPrivate (19 bytes for stereo); anything else is left out
+    if (hl >= 19 && hl <= 140 && !memcmp(hdr, "OpusHead", 8)) b64(hdr, hl, h64, sizeof h64);
+    snprintf(es_cfg.info, sizeof es_cfg.info, ",\"opusInfo\":{\"channels\":%d,\"sampleRate\":%.1f%s%s%s}",
+             c.channels, c.rate / 1000.0, h64[0] ? ",\"streamHeader\":\"" : "", h64, h64[0] ? "\"" : "");
+  } else {
+    L("audio cfg: codec %d unknown", c.codec);
+    return;
+  }
+  es_cfg.codec = c.codec;
+  L("audio cfg: %s %d Hz, %d ch, header %u bytes", c.codec == 1 ? "AAC" : "Opus", c.rate, c.channels, hl);
+}
+static void es_apply_volume(const char *why) {
+  if (!smp_self || !smp_setvol || !es_rewritten) return;
+  char m[96]; snprintf(m, sizeof m, "{\"volume\":%d,\"ease\":{\"duration\":0,\"type\":\"Linear\"}}", es_vol);
+  _Bool r = smp_setvol(smp_self, m);
+  L("smp setVolume %d (%s) = %d", es_vol, why, r);
+}
+// libplayerAPIs has Feed under the C++11 string ABI name, so cn_smp_load switches NDL's loads to BUFFERSTREAM
+static int smp_has_feed(void) {
+  void *h = dlopen("libplayerAPIs.so.1", RTLD_NOW | RTLD_LOCAL);
+  return h && dlsym(h, "_ZN17StarfishMediaAPIs4FeedB5cxx11EPKc");
+}
+// At startup: compressed audio needs BUFFERSTREAM through NDL (cn_smp_load: the C++11 Feed) and setVolume.
+static void es_setup(const char *opts) {
+  if (ndl_mode != 2 || !smp_buffer || strstr(opts, "esaudio=off")) { L("compressed audio: off"); return; }
+  if (!smp_has_feed()) { L("compressed audio: off (no C++11 Feed)"); return; }
+  void *h = dlopen("libplayerAPIs.so.1", RTLD_NOW | RTLD_LOCAL);
+  *(void **)&smp_setvol = dlsym(h, "_ZN17StarfishMediaAPIs9setVolumeEPKc");
+  if (!smp_setvol) { L("compressed audio: off (no StarfishMediaAPIs::setVolume)"); return; }
+  es_ok = 1;
+  const char *codecs = strstr(opts, "esaudio=aac") ? "aac" : "aac,opus";
+  setenv("CN_MEDIA_ES_AUDIO", codecs, 1);
+  L("compressed audio: %s", codecs);
+}
 static int smp_json_int(const char *s, const char *key, int def) {
   char pat[64]; snprintf(pat, sizeof pat, "\"%s\":", key);
   const char *p = strstr(s, pat); return p ? atoi(p + strlen(pat)) : def;
@@ -176,14 +260,18 @@ static char *smp_buffer_payload(const char *in) {
   static const double khz[] = { 48, 48, 44.1, 32, 24, 16, 12, 8, 22.05 };
   double k = (rate >= 0 && rate <= 8) ? khz[rate] : 48;
   if (!vcodec[0]) return NULL;
-  char aud[64] = "", pcm[160] = "";
-  if (acodec[0]) {
+  char aud[64] = "", pcm[sizeof es_cur.info] = "";
+  if (es_cur.codec && acodec[0]) {
+    // compressed audio (patch 0073): the stream's own codec instead of PCM
+    snprintf(aud, sizeof aud, ",\"audio\":\"%s\"", es_cur.codec == 1 ? "AAC" : "OPUS");
+    snprintf(pcm, sizeof pcm, "%s", es_cur.info);
+  } else if (acodec[0]) {
     snprintf(aud, sizeof aud, ",\"audio\":\"%s\"", acodec);
     snprintf(pcm, sizeof pcm, ",\"pcmInfo\":{\"channelMode\":\"stereo\",\"format\":\"S16LE\",\"sampleRate\":%.2f,"
              "\"bitsPerSample\":16,\"layout\":\"interleaved\"}", k);
   }
-  char *out = malloc(2048); if (!out) return NULL;
-  snprintf(out, 2048,
+  char *out = malloc(4096); if (!out) return NULL;
+  snprintf(out, 4096,
     "{\"args\":[{\"mediaTransportType\":\"BUFFERSTREAM\",\"option\":{\"appId\":\"%s\",\"windowId\":\"%s\","
     "\"externalStreamingInfo\":{\"contents\":{\"codec\":{\"video\":\"%s\"%s},"
     "\"esInfo\":{\"pauseAtDecodeTime\":true,\"ptsToDecode\":0,\"seperatedPTS\":true},\"format\":\"RAW\",\"provider\":\"Chrome\""
@@ -223,6 +311,8 @@ _Bool cn_smp_load(void *self, const char *payload, void (*cb)(int, long long, co
   L("smp load%s: %s", c ? " (BUFFERSTREAM)" : " (NDL's game player)", msg);
   _Bool r = real(self, msg, cb);
   L("smp load = %d", r);
+  smp_self = c && r ? self : NULL;
+  es_rewritten = c && r && es_cur.codec;
   free(c);
   return r;
 }
@@ -264,6 +354,12 @@ void cn_smp_feed(void *ret, void *self, const char *payload) {
   }
   static int bad_logged;
   int ok = res && strstr(res, "Ok");
+  if (es_rewritten && strstr(msg, "\"esData\":2")) {  // compressed audio: log the first ones, check the volume
+    es_afeeds++;
+    if (es_afeeds <= 3) L("smp audio feed %ld: %s -> %s", es_afeeds, msg, res ? res : "?");
+    // a volume set before the player finished loading may be lost: set it again early on (muted previews)
+    if (es_vol != 100 && (es_afeeds == 1 || es_afeeds == 10 || es_afeeds == 50 || es_afeeds == 200)) es_apply_volume("again");
+  }
   if (smp_feeds_logged < 6) { smp_feeds_logged++; L("smp feed: %s -> %s", msg, res ? res : "?"); }
   else if (!ok && bad_logged < 20) { bad_logged++; L("smp feed not ok: %s -> %s", msg, res ? res : "?"); }
 }
@@ -610,6 +706,8 @@ static void sf_close(const char *why) {
 }
 
 static void stream_close(const char *why) {
+  // compressed audio state belongs to the stream; NDL frees its player object at unload
+  smp_self = NULL; es_rewritten = 0; o_es_silent = 0; memset(&es_cur, 0, sizeof es_cur);
   if (sf_api) { sf_close(why); loaded = 0; cur_owner = -1; memset(cur_token, 0, sizeof cur_token); return; }
   if (ndl_mode == 1) {
     if (old_aopen) { int r = ndl1_aclose(); L("audio close (%s) = %d", why, r); old_aopen = 0; }
@@ -734,13 +832,21 @@ static void stream_open(int fd, const struct cn_open *o) {
   info.audio.pcm.type = 1; info.audio.pcm.format = "S16LE"; info.audio.pcm.layout = "interleaved";
   info.audio.pcm.channelMode = "stereo"; info.audio.pcm.sampleRate = 1;
   for (unsigned i = 0; i < sizeof rates / sizeof rates[0]; i++) if (rates[i][0] == cur_rate) info.audio.pcm.sampleRate = rates[i][1];
+  // compressed audio: the AUDIOCFG the renderer sent just before this OPEN; cn_smp_load puts it in the load message
+  if (es_cfg.codec && o->audio_rate && !memcmp(es_cfg.token, o->token, sizeof o->token)) es_cur = es_cfg;
+  es_afeeds = 0; es_vol = 100;  // the renderer sends VOLUME right after its OPEN
   int r3 = ndl_load(&info, load_cb);
+  if (es_cur.codec && !r3 && !es_rewritten) {
+    // NDL kept its game player (PCM only): drop the compressed audio and feed silence, as for a stream without audio
+    L("compressed audio: the load stayed on NDL's game player, stream plays without sound");
+    o_es_silent = 1;
+  }
   L("open codec=%d %dx%d audio=%d: setwindow=%d init=%d load=%d (%s)", o->codec, o->width, o->height,
     o->audio_rate, r, r2, r3, r3 ? ndl_err() : "");
   if (r3) { stream_close("load failed"); return; }
   vframes = 0;
   loaded = 1; cur_owner = fd; memcpy(cur_token, o->token, sizeof cur_token);
-  if (!o->audio_rate) cur_rate = 0;  // video only: we feed silence
+  if (!o->audio_rate || o_es_silent) cur_rate = 0;  // video only: we feed silence
   src_w = o->width; src_h = o->height;
   if (chrome_window_id[0] && winid_fd >= 0) {
     uint32_t m[4] = { CN_VSIZE, 8, (uint32_t)o->width, (uint32_t)o->height };
@@ -761,6 +867,7 @@ static void on_msg(int fd, uint32_t type, unsigned char *p, uint32_t len) {
     if (!loaded || fd != cur_owner || len < 8) break;
     long long pts; memcpy(&pts, p, 8);
     if (sf_api) { sf_send(type == CN_VIDEO, p + 8, len - 8, pts); break; }
+    if (type == CN_AUDIO && o_es_silent) break;  // compressed audio NDL's game player can't take
     if (ndl_mode == 1) {  // API 1: no pts, and a failed call ends the session's hardware video (old_fail)
       if (old_play(fd, type == CN_VIDEO, p + 8, len - 8, pts) && type == CN_VIDEO && !cur_rate)
         old_play(fd, 0, silence, sizeof silence, pts);
@@ -784,6 +891,19 @@ static void on_msg(int fd, uint32_t type, unsigned char *p, uint32_t len) {
   case CN_CLOSE:
     if (len >= 16 && !memcmp(p, cur_token, 16)) stream_close("close");
     break;
+  case CN_AUDIOCFG:
+    es_audiocfg(p, len);
+    break;
+  case CN_VOLUME: {
+    float v;
+    if (len < 20 || !loaded || fd != cur_owner || memcmp(p, cur_token, 16)) break;
+    memcpy(&v, p + 16, sizeof v);
+    int nv = !(v > 0) ? 0 : v >= 1 ? 100 : (int)(v * 100 + 0.5f);  // NaN counts as 0
+    int changed = nv != es_vol;
+    es_vol = nv;
+    if (changed || es_afeeds == 0) es_apply_volume("page");
+    break;
+  }
   case CN_GEOM: {
     if (len < sizeof(struct cn_geom)) break;
     const struct cn_geom *g = (const struct cn_geom *)p;
@@ -1365,7 +1485,8 @@ int main(int argc, char **argv) {
   if (tv_too_old(tdir, bin)) return 1;
   // troubleshooting options: /tmp/<appid>/media.opts, words: nohw (no hardware video), gpu=on|off (run.sh),
   // gpuprobe / nogpuprobe (GPU report), noss (no screen saver guard), smp=game (NDL's game-streaming player), smp=ndl
-  // (webOS 4: NDL API 1 instead of the direct player), smp=direct (webOS 5+: the direct player), webgpu=on, omnibox=lite (run.sh)
+  // (webOS 4: NDL API 1 instead of the direct player), smp=direct (webOS 5+: the direct player), webgpu=on, omnibox=lite (run.sh),
+  // esaudio=off (PCM audio, as before 1.1.8) or esaudio=aac (compressed audio for AAC only, Opus as PCM)
   char opts[256] = {0}, optp[700]; snprintf(optp, sizeof optp, "%s/media.opts", tdir);
   // the whole file (run.sh reads its options from any line), newlines shown as spaces in the log
   FILE *of = fopen(optp, "r");
@@ -1402,6 +1523,13 @@ int main(int argc, char **argv) {
     // API 1 has no exported window, so the compositor probe is only for API 2
     if (ndl_mode == 2) exported_set_property = probe_set_property();
     setenv("CN_EXPORTED_SET_PROPERTY", exported_set_property ? "1" : "0", 1);
+    // patch 0073: LG's buffered player plays each block at its time, so the renderer sends audio further ahead
+    // (CN_MEDIA_BUFFERED); compressed audio only on BUFFERSTREAM through NDL
+    if (sf_mode == SF_OFF) es_setup(opts);
+    else L("compressed audio: off (direct player)");
+    int buffered = sf_mode != SF_OFF || (ndl_mode == 2 && smp_buffer && smp_has_feed());
+    if (buffered) setenv("CN_MEDIA_BUFFERED", "1", 1);
+    L("buffered player: %s", buffered ? "yes, audio lead 500 ms" : "no (NDL's game player)");
   }
   // Chromium reads this before it starts: new, old (webOS 4, NDL API 1) or none (no hardware video)
   setenv("CN_NDL_API", ndl_mode == 2 ? "new" : ndl_mode == 1 ? "old" : "none", 1);

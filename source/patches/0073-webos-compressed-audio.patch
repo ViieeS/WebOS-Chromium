@@ -1,0 +1,370 @@
+# why: Hardware video's sound was decoded in the renderer and sent to the TV as PCM, 150 ms ahead, with each block's
+# time taken from the wall clock at the moment it was sent (rounded down to whole ms). When the page's main thread
+# was busy LG's audio buffer ran dry, and blocks landed a few ms off their neighbours; #37's recordings have 20 ms
+# pieces repeated (up to 31% in one clip). Three changes, all in the hardware video renderer (patch 0023):
+# - audio timestamps follow the media's own timestamps from one anchor (re-anchored on start, seek, resume, or a
+#   jump of more than 40 ms against the clock);
+# - on LG's buffered player (the launcher sets CN_MEDIA_BUFFERED=1: BUFFERSTREAM on webOS 5+, the direct player on
+#   webOS 4) audio goes 500 ms ahead instead of 150 (CN_NDL_AUDIO_LEAD_MS);
+# - when the launcher offers it (CN_MEDIA_ES_AUDIO, webOS 5+ BUFFERSTREAM with StarfishMediaAPIs::setVolume), AAC
+#   and Opus go to the TV's decoder as they are, as LG's own browser does: AAC frames get a 7-byte ADTS header
+#   from the AudioSpecificConfig, Opus packets go with the OpusHead. New messages: AUDIOCFG (10, before OPEN) and
+#   VOLUME (11; the page's volume, since compressed audio can't be scaled here). media.opts "esaudio=off" keeps PCM.
+# Facts only from Kodi (MediaPipelineWebOS), SS4S (smp_player.c) and Wren: which codecs and JSON keys LG's player
+# takes. No code from them.
+diff --git a/src/content/renderer/media/cn_ndl_renderer.cc b/src/content/renderer/media/cn_ndl_renderer.cc
+index e9f1a36..8a60d51 100644
+--- a/src/content/renderer/media/cn_ndl_renderer.cc
++++ b/src/content/renderer/media/cn_ndl_renderer.cc
+@@ -50,6 +50,12 @@ namespace content {
+ namespace {
+ 
+ enum : uint32_t { kOpen = 1, kVideo = 2, kAudio = 3, kClose = 4, kSrc = 6 };
++// chromium-native (patch 0073): compressed audio. kAudioCfg comes before kOpen: the stream's audio codec (1 AAC with
++// ADTS headers on every frame, 2 Opus), rate, channels, AAC object type and the codec header (Opus: OpusHead; AAC:
++// AudioSpecificConfig) after it. kAudio then carries one compressed frame instead of PCM. kVolume: the page's volume
++// (float), so the launcher can set LG's player volume.
++enum : uint32_t { kAudioCfg = 10, kVolume = 11 };
++struct AudioCfg { uint64_t token[2]; int32_t codec, rate, channels, object_type; uint32_t header_len; };
+ struct Open { uint64_t token[2]; int32_t codec, width, height, audio_rate, audio_channels; };
+ struct Src { uint64_t token[2]; int32_t w, h; };
+ 
+@@ -75,6 +81,56 @@ bool OldNdlApi() {
+   const char* s = getenv("CN_NDL_API");
+   return s && !strcmp(s, "old");
+ }
++// chromium-native (patch 0073): the launcher feeds LG's buffered player (BUFFERSTREAM or the direct player), which
++// plays each block at its timestamp: audio can go further ahead, so a busy renderer (page scripts, swapping) no longer
++// empties LG's audio buffer, which sounded like short repeats and thumps (#37).
++bool BufferedPlayer() {
++  const char* s = getenv("CN_MEDIA_BUFFERED");
++  return s && !strcmp(s, "1");
++}
++// The compressed audio codecs the launcher's player takes ("aac,opus"), from CN_MEDIA_ES_AUDIO.
++bool EsAudioCodec(media::AudioCodec c) {
++  const char* s = getenv("CN_MEDIA_ES_AUDIO");
++  if (!s) return false;
++  if (c == media::AudioCodec::kAAC) return strstr(s, "aac") != nullptr;
++  if (c == media::AudioCodec::kOpus) return strstr(s, "opus") != nullptr;
++  return false;
++}
++// ADTS parameters from an AudioSpecificConfig (ISO 14496-3 1.6.2.1). HE-AAC (object type 5 or 29) is sent as its
++// AAC-LC core; decoders find the SBR part in the frames themselves.
++struct Adts { int profile = 1, freq_index = -1, channels = 0; };
++constexpr int kAdtsRates[] = {96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000, 7350};
++int AdtsFreqIndex(int hz) {
++  for (int i = 0; i < 13; i++) if (kAdtsRates[i] == hz) return i;
++  return -1;
++}
++bool ParseAsc(const std::vector<uint8_t>& asc, Adts* out) {
++  if (asc.size() < 2) return false;
++  size_t bit = 0;
++  auto get = [&](int n) {
++    int v = 0;
++    for (int i = 0; i < n; i++, bit++) {
++      if (bit / 8 >= asc.size()) return -1;
++      v = (v << 1) | ((asc[bit / 8] >> (7 - bit % 8)) & 1);
++    }
++    return v;
++  };
++  int aot = get(5);
++  if (aot == 31) aot = 32 + get(6);
++  int fi = get(4);
++  if (fi == 15) return false;  // explicit rate: no ADTS index
++  int ch = get(4);
++  if (aot == 5 || aot == 29) {  // explicit SBR/PS signalling: extension rate, then the core object type
++    if (get(4) == 15) get(24);
++    aot = get(5);
++  }
++  if (aot < 1 || aot > 4 || fi < 0 || ch < 1 || ch > 7) return false;
++  out->profile = aot - 1;
++  out->freq_index = fi;
++  out->channels = ch;
++  return true;
++}
++
+ // Set when the launcher sends NOHW (type 9, zero length) after a failed NDL API 1 call (patch 0040). Renderers created
+ // after that use Chromium's software renderer.
+ constexpr uint32_t kNohw = 9;
+@@ -87,7 +143,8 @@ class CnNdlRenderer : public media::Renderer {
+                 media::VideoRendererSink* sink,
+                 media::MediaLog* media_log)
+       : fallback_(std::move(fallback)), task_runner_(std::move(task_runner)), sink_(sink), media_log_(media_log),
+-        token_(base::UnguessableToken::Create()), lead_(base::Milliseconds(EnvInt("CN_NDL_LEAD_MS", 150))) {}
++        token_(base::UnguessableToken::Create()), lead_(base::Milliseconds(EnvInt("CN_NDL_LEAD_MS", 150))),
++        audio_lead_(base::Milliseconds(EnvInt("CN_NDL_AUDIO_LEAD_MS", BufferedPlayer() ? 500 : 150))) {}
+ 
+   ~CnNdlRenderer() override {
+     if (fd_ >= 0) {
+@@ -110,6 +167,13 @@ class CnNdlRenderer : public media::Renderer {
+     video_->EnableBitstreamConverter();  // FFmpegDemuxer H.264/HEVC -> Annex B; MSE already is
+     LOG(WARNING) << "cn-ndl: hardware video " << media::GetCodecName(vcfg_.codec()) << " "
+                  << vcfg_.natural_size().ToString() << (audio_ ? " + audio" : "");
++    if (audio_ && UseEsAudio(audio_->audio_decoder_config())) {
++      LOG(WARNING) << "cn-ndl: audio " << media::GetCodecName(audio_->audio_decoder_config().codec())
++                   << " to the TV's decoder, " << audio_->audio_decoder_config().samples_per_second() << " Hz, "
++                   << audio_->audio_decoder_config().channels() << " channels";
++      FinishInit(std::move(init_cb));
++      return;
++    }
+     if (audio_) {
+       // Chromium decodes Opus (YouTube's audio) with OpusAudioDecoder; FFmpeg's decoder rejects it (on the TV:
+       // "audio decoder init failed" -> software playback). Everything else (AAC, MP3, Vorbis, FLAC) is FFmpeg.
+@@ -156,6 +220,8 @@ class CnNdlRenderer : public media::Renderer {
+     started_ = false;
+     pending_video_.reset();
+     audio_queue_.clear();
++    es_queue_.clear();
++    audio_anchored_ = false;
+     video_eos_ = audio_eos_ = ended_ = false;
+     sent_first_video_ = false;
+     SendClose();
+@@ -199,6 +265,7 @@ class CnNdlRenderer : public media::Renderer {
+     base_media_ = MediaTime();
+     base_wall_ = base::TimeTicks::Now();
+     playing_ = rate > 0;
++    audio_anchored_ = false;  // resumes at a new place on LG's timeline (AudioPtsMs)
+   }
+ 
+   void SetVolume(float volume) override {
+@@ -207,6 +274,8 @@ class CnNdlRenderer : public media::Renderer {
+       return;
+     }
+     volume_ = volume;
++    // chromium-native (patch 0073): compressed audio can't be scaled here; the launcher sets LG's player volume.
++    if (es_audio_ && started_) SendVolume();
+   }
+ 
+   base::TimeDelta GetMediaTime() override { return fallback_mode_ ? fallback_->GetMediaTime() : MediaTime(); }
+@@ -237,6 +306,27 @@ class CnNdlRenderer : public media::Renderer {
+     return true;
+   }
+ 
++  // chromium-native (patch 0073): AAC or Opus straight to the TV's decoder when the launcher's player takes it. Not
++  // for encrypted audio (Suitable sends those streams to software) or AAC without a usable AudioSpecificConfig.
++  // media.opts "esaudio=off" keeps PCM (the launcher then leaves CN_MEDIA_ES_AUDIO unset).
++  bool UseEsAudio(const media::AudioDecoderConfig& ac) {
++    if (!EsAudioCodec(ac.codec()) || ac.is_encrypted() || ac.channels() < 1 || ac.channels() > 8) return false;
++    es_codec_ = ac.codec() == media::AudioCodec::kAAC ? 1 : 2;
++    if (es_codec_ == 1) {
++      Adts a;
++      if (!ParseAsc(ac.extra_data(), &a)) {
++        a.freq_index = AdtsFreqIndex(ac.samples_per_second());
++        a.channels = ac.channels();  // ADTS channel configs 1-6 are these counts (7 means 8 channels)
++        if (a.freq_index < 0 || a.channels > 6) return false;
++      }
++      adts_ = a;
++    }
++    es_rate_ = ac.samples_per_second();
++    es_channels_ = ac.channels();
++    es_audio_ = true;
++    return true;
++  }
++
+   bool Connect() {
+     const char* path = getenv("CN_MEDIA_SOCK");
+     if (!path || !*path) return false;
+@@ -341,7 +431,21 @@ class CnNdlRenderer : public media::Renderer {
+     out[1] = token_.GetLowForSerialization();
+   }
+ 
++  void SendAudioCfg() {
++    const auto ac = audio_->audio_decoder_config();
++    AudioCfg c{};
++    Token(c.token);
++    c.codec = es_codec_;
++    // AAC: the rate in the ADTS headers (HE-AAC: the core rate, half of what Chromium reports)
++    c.rate = es_codec_ == 1 ? kAdtsRates[adts_.freq_index] : ac.samples_per_second();
++    c.channels = ac.channels();
++    c.object_type = adts_.profile + 1;
++    c.header_len = static_cast<uint32_t>(ac.extra_data().size());
++    Send(kAudioCfg, &c, sizeof(c), ac.extra_data().data(), ac.extra_data().size());
++  }
++
+   void SendOpen() {
++    if (es_audio_) SendAudioCfg();
+     Open o{};
+     Token(o.token);
+     o.codec = NdlCodec(vcfg_.codec());
+@@ -350,6 +454,13 @@ class CnNdlRenderer : public media::Renderer {
+     o.audio_rate = audio_ ? audio_->audio_decoder_config().samples_per_second() : 0;
+     o.audio_channels = 2;
+     Send(kOpen, &o, sizeof(o), nullptr, 0);
++    if (es_audio_) SendVolume();  // the pipeline set the volume before StartPlayingFrom; muted pages stay muted
++  }
++  void SendVolume() {
++    uint64_t t[2];
++    Token(t);
++    const float v = volume_;
++    Send(kVolume, t, sizeof(t), &v, sizeof(v));
+   }
+   void SendClose() {
+     uint64_t t[2];
+@@ -409,9 +520,13 @@ class CnNdlRenderer : public media::Renderer {
+ 
+   void RequestAudio() {
+     if (!audio_ || audio_read_pending_ || audio_decode_pending_ || audio_eos_ || !started_) return;
+-    base::TimeDelta queued = audio_queue_.empty() ? base::TimeDelta()
+-                                                  : audio_queue_.back()->timestamp() - audio_queue_.front()->timestamp();
+-    if (queued > base::Seconds(1)) return;
++    base::TimeDelta queued;
++    if (es_audio_ && !es_queue_.empty()) {
++      queued = es_queue_.back()->timestamp() - es_queue_.front()->timestamp();
++    } else if (!audio_queue_.empty()) {
++      queued = audio_queue_.back()->timestamp() - audio_queue_.front()->timestamp();
++    }
++    if (queued > std::max(base::Seconds(1), audio_lead_ + base::Milliseconds(500))) return;
+     audio_read_pending_ = true;
+     audio_->Read(1, base::BindOnce(&CnNdlRenderer::OnAudioRead, weak_.GetWeakPtr(), gen_));
+   }
+@@ -419,6 +534,10 @@ class CnNdlRenderer : public media::Renderer {
+   void OnAudioRead(int gen, media::DemuxerStream::Status status, media::DemuxerStream::DecoderBufferVector bufs) {
+     audio_read_pending_ = false;
+     if (gen != gen_ || !started_) return;
++    if (es_audio_) {
++      OnEsAudioRead(status, std::move(bufs));
++      return;
++    }
+     if (status == media::DemuxerStream::kConfigChanged) {
+       // New audio format mid-stream: re-init the decoder; keep going.
+       audio_decode_pending_ = true;
+@@ -439,6 +558,38 @@ class CnNdlRenderer : public media::Renderer {
+                            base::BindOnce(&CnNdlRenderer::OnAudioDecoded, weak_.GetWeakPtr(), gen, eos));
+   }
+ 
++  // chromium-native (patch 0073): compressed audio goes on as it came from the demuxer.
++  void OnEsAudioRead(media::DemuxerStream::Status status, media::DemuxerStream::DecoderBufferVector bufs) {
++    if (status == media::DemuxerStream::kConfigChanged) {
++      const auto ac = audio_->audio_decoder_config();
++      const int old_codec = es_codec_, old_rate = es_rate_, old_channels = es_channels_;
++      if (!UseEsAudio(ac)) {  // a codec the TV's decoder doesn't get from us (no decoder here either)
++        LOG(WARNING) << "cn-ndl: audio changed to " << media::GetCodecName(ac.codec()) << " mid-stream, stopping";
++        client_->OnError(media::PIPELINE_ERROR_DECODE);
++        return;
++      }
++      if (es_codec_ != old_codec || es_rate_ != old_rate || es_channels_ != old_channels) {
++        // LG's player is loaded for one audio format: a new stream, as for a video codec switch
++        LOG(WARNING) << "cn-ndl: audio format changed mid-stream, new stream";
++        audio_anchored_ = false;
++        SendOpen();
++      }
++      Pump();
++      return;
++    }
++    if (status == media::DemuxerStream::kError) {
++      client_->OnError(media::PIPELINE_ERROR_READ);
++      return;
++    }
++    if (status != media::DemuxerStream::kOk || bufs.empty()) return;
++    if (bufs[0]->end_of_stream()) {
++      audio_eos_ = true;
++    } else {
++      es_queue_.push_back(std::move(bufs[0]));
++    }
++    Pump();
++  }
++
+   void OnAudioReinit(int gen, media::DecoderStatus status) {
+     audio_decode_pending_ = false;
+     if (!status.is_ok()) client_->OnError(media::PIPELINE_ERROR_DECODE);
+@@ -480,11 +631,51 @@ class CnNdlRenderer : public media::Renderer {
+       pcm_[2 * i] = static_cast<int16_t>(std::clamp(l * v, -1.f, 1.f) * 32767.f);
+       pcm_[2 * i + 1] = static_cast<int16_t>(std::clamp(r * v, -1.f, 1.f) * 32767.f);
+     }
+-    int64_t pts = PtsMs(b.timestamp());
++    int64_t pts = AudioPtsMs(b.timestamp());
+     Send(kAudio, &pts, sizeof(pts), pcm_.data(), pcm_.size() * sizeof(int16_t));
+     last_audio_end_ = b.timestamp() + b.duration();
+   }
+ 
++  // chromium-native (patch 0073): audio timestamps on one continuous line. PtsMs maps a media time to LG's timeline
++  // through the wall clock, so each block's value moved with the moment it was sent (rounded down to whole ms): a
++  // 44.1 kHz AAC frame (23.2 ms) came out as 23 or 24 ms, and blocks sent during a pause in the page's main thread
++  // landed later than their neighbours. Now the first block after a start, seek or resume fixes the offset and the
++  // next ones follow their media timestamps; a jump of more than 40 ms against PtsMs (a stall) sets a new offset.
++  int64_t AudioPtsMs(base::TimeDelta ts) {
++    const int64_t wall_ms = PtsMs(ts);
++    if (audio_anchored_) {
++      const int64_t us = audio_anchor_us_ + (ts - audio_anchor_ts_).InMicroseconds();
++      const int64_t ms = std::max<int64_t>(0, us / 1000);
++      if (std::abs(ms - wall_ms) <= 40) return ms;
++    }
++    audio_anchored_ = true;
++    audio_anchor_us_ = wall_ms * 1000;
++    audio_anchor_ts_ = ts;
++    return wall_ms;
++  }
++
++  // chromium-native (patch 0073): one compressed frame; AAC gets its 7-byte ADTS header (no CRC).
++  void SendEsAudio(const media::DecoderBuffer& b) {
++    const uint8_t* p = b.size() ? &*b.begin() : nullptr;
++    const size_t n = b.size();
++    if (!p || !n) return;
++    int64_t pts = AudioPtsMs(b.timestamp());
++    if (es_codec_ == 1 && !(n >= 2 && p[0] == 0xFF && (p[1] & 0xF0) == 0xF0)) {
++      const size_t len = n + 7;
++      uint8_t h[7] = {0xFF, 0xF1,
++                      static_cast<uint8_t>(((adts_.profile & 3) << 6) | ((adts_.freq_index & 0xF) << 2) |
++                                           ((adts_.channels >> 2) & 1)),
++                      static_cast<uint8_t>(((adts_.channels & 3) << 6) | ((len >> 11) & 3)),
++                      static_cast<uint8_t>((len >> 3) & 0xFF), static_cast<uint8_t>(((len & 7) << 5) | 0x1F), 0xFC};
++      es_frame_.assign(h, h + 7);
++      es_frame_.insert(es_frame_.end(), p, p + n);
++      Send(kAudio, &pts, sizeof(pts), es_frame_.data(), es_frame_.size());
++    } else {
++      Send(kAudio, &pts, sizeof(pts), p, n);
++    }
++    last_audio_end_ = b.timestamp() + b.duration();
++  }
++
+   void SendVideo(const media::DecoderBuffer& b) {
+     int64_t pts = PtsMs(b.timestamp());
+     const uint8_t* p = b.size() ? &*b.begin() : nullptr;
+@@ -534,17 +725,21 @@ class CnNdlRenderer : public media::Renderer {
+       pending_video_.reset();
+       VideoSent(pts);
+     }
+-    while (playing_ && !audio_queue_.empty() && audio_queue_.front()->timestamp() - now <= lead_) {
++    while (playing_ && !audio_queue_.empty() && audio_queue_.front()->timestamp() - now <= audio_lead_) {
+       SendAudio(*audio_queue_.front());
+       audio_queue_.pop_front();
+     }
++    while (playing_ && !es_queue_.empty() && es_queue_.front()->timestamp() - now <= audio_lead_) {
++      SendEsAudio(*es_queue_.front());
++      es_queue_.pop_front();
++    }
+     RequestVideo();
+     RequestAudio();
+-    if (!have_enough_ && (sent_first_video_ || video_eos_) && (!audio_ || !audio_queue_.empty() || audio_eos_)) {
++    if (!have_enough_ && (sent_first_video_ || video_eos_) && (!audio_ || !audio_queue_.empty() || !es_queue_.empty() || audio_eos_)) {
+       have_enough_ = true;
+       client_->OnBufferingStateChange(media::BUFFERING_HAVE_ENOUGH, media::BUFFERING_CHANGE_REASON_UNKNOWN);
+     }
+-    if (!ended_ && video_eos_ && !pending_video_ && (!audio_ || (audio_eos_ && audio_queue_.empty())) &&
++    if (!ended_ && video_eos_ && !pending_video_ && (!audio_ || (audio_eos_ && audio_queue_.empty() && es_queue_.empty())) &&
+         now >= std::max(last_video_ts_, last_audio_end_)) {
+       ended_ = true;
+       client_->OnEnded();
+@@ -613,6 +808,7 @@ class CnNdlRenderer : public media::Renderer {
+   std::unique_ptr<media::AudioDecoder> audio_decoder_;
+   const base::UnguessableToken token_;
+   const base::TimeDelta lead_;
++  const base::TimeDelta audio_lead_;  // chromium-native (patch 0073)
+   media::VideoDecoderConfig vcfg_;
+   gfx::Size natural_size_;
+   media::PipelineStatistics stats_;
+@@ -624,6 +820,14 @@ class CnNdlRenderer : public media::Renderer {
+   bool ticking_ = false;
+   bool nohw_reported_ = false;
+   float volume_ = 1.f;
++  // chromium-native (patch 0073)
++  bool es_audio_ = false, audio_anchored_ = false;
++  int es_codec_ = 0, es_rate_ = 0, es_channels_ = 0;
++  Adts adts_;
++  int64_t audio_anchor_us_ = 0;
++  base::TimeDelta audio_anchor_ts_;
++  std::deque<scoped_refptr<media::DecoderBuffer>> es_queue_;
++  std::vector<uint8_t> es_frame_;
+   base::TimeDelta base_media_, last_media_, last_video_ts_, last_audio_end_;
+   base::TimeTicks base_wall_, open_wall_;
+   scoped_refptr<media::DecoderBuffer> pending_video_;
