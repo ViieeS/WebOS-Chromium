@@ -3,7 +3,9 @@
 # no sysfs for jailed apps, SDL's webOS port polls /dev/input instead). On webOS the Linux fetcher now reads
 # /proc/bus/input/devices at start and every 3 s while pages read gamepads: devices with a js node and joystick or
 # gamepad buttons (BTN_JOYSTICK..BTN_THUMBR, udev's ID_INPUT_JOYSTICK test), not LG's remotes ("LGE ... RCU",
-# 0x9998/0x9999), are opened with their name and ids from that file. webOS 4 (Beanjar 4.4.3) makes the js nodes
+# 0x9998/0x9999), are opened with their name and ids from that file. Its bitmaps come in words of the reading
+# program's long: 32 bits for this 32-bit browser, also on the aarch64 kernels of newer TVs (1.1.20 read 64-bit words
+# there and missed every pad: LG OLED webOS 10.3.2, a phone as Bluetooth pad). webOS 4 (Beanjar 4.4.3) makes the js nodes
 # root-only (0600) while the event nodes are open to the app's group: then the pad is read from its event node, with
 # joydev's button and axis numbering and axis correction rebuilt (linux joydev.c, facts only), so the standard
 # mappings work as with the js node (checked against the kernel's joydev: beanjar-runner jdtest). Also from webOS
@@ -463,17 +465,16 @@ index ecd0fe3..b7250e8 100644
    base::ScopedFD hidraw_fd_;
  
 diff --git a/src/device/gamepad/gamepad_platform_data_fetcher_linux.cc b/src/device/gamepad/gamepad_platform_data_fetcher_linux.cc
-index a6d55e2..4178ee2 100644
+index a6d55e2..3df958b 100644
 --- a/src/device/gamepad/gamepad_platform_data_fetcher_linux.cc
 +++ b/src/device/gamepad/gamepad_platform_data_fetcher_linux.cc
-@@ -28,6 +28,18 @@
+@@ -28,6 +28,17 @@
  #include "device/udev_linux/scoped_udev.h"
  #include "device/udev_linux/udev.h"
  
 +#if defined(OS_WEBOS)
 +#include <errno.h>
 +#include <stdio.h>
-+#include <sys/utsname.h>
 +
 +#include "base/logging.h"
 +#include "base/no_destructor.h"
@@ -485,7 +486,7 @@ index a6d55e2..4178ee2 100644
  namespace device {
  
  namespace {
-@@ -103,6 +115,13 @@ GamepadSource GamepadPlatformDataFetcherLinux::source() {
+@@ -103,6 +114,13 @@ GamepadSource GamepadPlatformDataFetcherLinux::source() {
  }
  
  void GamepadPlatformDataFetcherLinux::OnAddedToProvider() {
@@ -499,7 +500,7 @@ index a6d55e2..4178ee2 100644
    udev_watcher_ = UdevWatcher::StartWatching(
        this, {{UdevWatcher::Filter(UdevGamepadLinux::kInputSubsystem, ""),
                UdevWatcher::Filter(UdevGamepadLinux::kHidrawSubsystem, "")}});
-@@ -115,6 +134,7 @@ void GamepadPlatformDataFetcherLinux::OnAddedToProvider() {
+@@ -115,6 +133,7 @@ void GamepadPlatformDataFetcherLinux::OnAddedToProvider() {
      return;
    }
    udev_watcher_->EnumerateExistingDevices();
@@ -507,7 +508,7 @@ index a6d55e2..4178ee2 100644
  }
  
  void GamepadPlatformDataFetcherLinux::OnDeviceAdded(
-@@ -134,6 +154,15 @@ void GamepadPlatformDataFetcherLinux::OnDeviceChanged(
+@@ -134,6 +153,15 @@ void GamepadPlatformDataFetcherLinux::OnDeviceChanged(
  
  void GamepadPlatformDataFetcherLinux::GetGamepadData(bool) {
    TRACE_EVENT0("GAMEPAD", "GetGamepadData");
@@ -523,7 +524,7 @@ index a6d55e2..4178ee2 100644
  
    // Update our internal state.
    for (const auto& device : devices_) {
-@@ -378,6 +407,242 @@ void GamepadPlatformDataFetcherLinux::OnHidrawDeviceOpened(
+@@ -378,6 +406,241 @@ void GamepadPlatformDataFetcherLinux::OnHidrawDeviceOpened(
    pad.vibration_actuator.not_null = device->SupportsVibration();
  }
  
@@ -540,12 +541,12 @@ index a6d55e2..4178ee2 100644
 +  return *callback;
 +}
 +
-+// The kernel prints /proc/bus/input/devices bitmaps as words of its own long:
-+// 64 bits on an aarch64 kernel, also under a 32-bit browser.
-+bool WebosKernelLongIs64() {
-+  struct utsname u;
-+  return uname(&u) == 0 && strstr(u.machine, "64") != nullptr;
-+}
++// The kernel prints /proc/bus/input/devices bitmaps in words of the reading
++// process's long: a 32-bit browser gets 32-bit words also from an aarch64
++// kernel (input_bits_to_string, its in_compat_syscall() branch). LG OLED
++// webOS 10.3.2, aarch64 kernel: a Bluetooth pad's KEY=ffff0000 0 0 0 0 0 0 0 0 0
++// (BTN_SOUTH..0x13f set in 32-bit words).
++constexpr int kWebosBitmapWordBits = 8 * sizeof(unsigned long);
 +
 +// A bit of a "B: KEY=" bitmap: hex words, most significant first.
 +bool WebosKeyBit(const std::vector<std::string>& words, int code, int bits) {
@@ -595,7 +596,6 @@ index a6d55e2..4178ee2 100644
 +    }
 +    return;
 +  }
-+  const bool long64 = WebosKernelLongIs64();
 +  std::vector<WebosInputDevice> devices;
 +  WebosInputDevice cur;
 +  std::string phys;
@@ -663,7 +663,7 @@ index a6d55e2..4178ee2 100644
 +    // BTN_THUMBR (0x13e); udev's ID_INPUT_JOYSTICK tests the same range.
 +    bool buttons = false;
 +    for (int code = 0x120; code <= 0x13e && !buttons; ++code)
-+      buttons = WebosKeyBit(dev.key_bits, code, long64 ? 64 : 32);
++      buttons = WebosKeyBit(dev.key_bits, code, kWebosBitmapWordBits);
 +    if (!buttons)
 +      continue;
 +    if (webos_present_.count(dev.key) || WebosAddDevice(dev))
