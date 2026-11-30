@@ -139,7 +139,7 @@ Reported working by testers:
 How fast it is depends a lot on the model. If you try it on another TV, please report it with the TV compatibility
 issue template, whether it works or not.
 
-## New in 1.1.20
+## New in 1.1.21
 
 - Gamepads work on web pages (USB and Bluetooth pads, for example in browser games and cloud gaming sites). While a
   page uses the pad, webOS 8.3 and newer no longer turn its buttons into remote keys as well.
