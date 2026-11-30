@@ -5,13 +5,14 @@
 # gamepad buttons (BTN_JOYSTICK..BTN_THUMBR, udev's ID_INPUT_JOYSTICK test), not LG's remotes ("LGE ... RCU",
 # 0x9998/0x9999), are opened with their name and ids from that file. Its bitmaps come in words of the reading
 # program's long: 32 bits for this 32-bit browser, also on the aarch64 kernels of newer TVs (1.1.20 read 64-bit words
-# there and missed every pad: LG OLED webOS 10.3.2, a phone as Bluetooth pad). webOS 4 (Beanjar 4.4.3) makes the js nodes
-# root-only (0600) while the event nodes are open to the app's group: then the pad is read from its event node, with
-# joydev's button and axis numbering and axis correction rebuilt (linux joydev.c, facts only), so the standard
-# mappings work as with the js node (checked against the kernel's joydev: beanjar-runner jdtest). Also from webOS
-# 8.3 the TV turns pad input into navigation keys unless the window sets cloudgame_active (as SDL's webOS port does):
-# BrowserView sets it while pages read gamepads (GamepadProvider pause / resume), so a pad still moves around the
-# browser otherwise. Logged as "cn-gamepad:" in browser.log (LOG(ERROR): a release build prints only errors there).
+# there and missed every pad: LG 43UR7500, webOS 10.3.2, a phone as Bluetooth pad). webOS 4 (Beanjar 4.4.3) makes the
+# js nodes root-only (0600) while the event nodes are open to the app's group: then the pad is read from its event
+# node, with joydev's button and axis numbering and axis correction rebuilt (linux joydev.c, facts only), so the
+# standard mappings work as with the js node (checked against the kernel's joydev: beanjar-runner jdtest). Also from
+# webOS 8.3 the TV turns pad input into navigation keys unless the window sets cloudgame_active (as SDL's webOS port
+# does): BrowserView sets it while pages read gamepads (GamepadProvider pause / resume), so a pad still moves around
+# the browser otherwise. Logged as "cn-gamepad:" in browser.log (LOG(ERROR): a release build prints only errors
+# there).
 diff --git a/src/chrome/browser/ui/BUILD.gn b/src/chrome/browser/ui/BUILD.gn
 index 505d0b8..c50c392 100644
 --- a/src/chrome/browser/ui/BUILD.gn
@@ -465,7 +466,7 @@ index ecd0fe3..b7250e8 100644
    base::ScopedFD hidraw_fd_;
  
 diff --git a/src/device/gamepad/gamepad_platform_data_fetcher_linux.cc b/src/device/gamepad/gamepad_platform_data_fetcher_linux.cc
-index a6d55e2..3df958b 100644
+index a6d55e2..3da4095 100644
 --- a/src/device/gamepad/gamepad_platform_data_fetcher_linux.cc
 +++ b/src/device/gamepad/gamepad_platform_data_fetcher_linux.cc
 @@ -28,6 +28,17 @@
@@ -543,7 +544,7 @@ index a6d55e2..3df958b 100644
 +
 +// The kernel prints /proc/bus/input/devices bitmaps in words of the reading
 +// process's long: a 32-bit browser gets 32-bit words also from an aarch64
-+// kernel (input_bits_to_string, its in_compat_syscall() branch). LG OLED
++// kernel (input_bits_to_string, its in_compat_syscall() branch). LG 43UR7500,
 +// webOS 10.3.2, aarch64 kernel: a Bluetooth pad's KEY=ffff0000 0 0 0 0 0 0 0 0 0
 +// (BTN_SOUTH..0x13f set in 32-bit words).
 +constexpr int kWebosBitmapWordBits = 8 * sizeof(unsigned long);
