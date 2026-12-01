@@ -139,11 +139,13 @@ Reported working by testers:
 How fast it is depends a lot on the model. If you try it on another TV, please report it with the TV compatibility
 issue template, whether it works or not.
 
-## New in 1.1.22
+## New in 1.1.23
 
 - Downloads no longer vanish when Settings > Downloads > "Ask where to save each file" is on, and "Save link as",
   "Save image as", a PDF's download button and "Save page as" now work (#44). webOS has no file dialog for apps, so
   these save straight to the browser's Downloads folder. A file with the same name gets " (1)" added.
+- After a download stops with "Disk full", Resume now continues it once there is space again. Before, Resume
+  cancelled it.
 
 ## New in 1.1.21
 
