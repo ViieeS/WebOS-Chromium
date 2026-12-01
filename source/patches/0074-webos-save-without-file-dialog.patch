@@ -1,0 +1,149 @@
+# why: Downloads with "Ask where to save each file" on, "Save link as" (also Save image/video as and a PDF's download
+# button) and "Save page as" did nothing (issue #44): desktop Chrome on Linux asks the xdg desktop portal over D-Bus
+# for a file dialog, webOS has no D-Bus session bus, and Chrome then cancelled without a word. On webOS these now
+# save in the download folder without a dialog. Downloads keep the name Chrome picked (it already adds " (1)" when
+# the name is taken); "Save page as" uses the suggested name in the preselected format, with " (1)" added when the
+# file or its "_files" folder exists. A download that runs out of space, can't write its folder or has too long a
+# name now fails with Chrome's own message instead of vanishing. Other file dialogs (file uploads, a site's file
+# pickers, the download location's "Change" button) still cancel, as before.
+diff --git a/src/chrome/browser/download/chrome_download_manager_delegate.cc b/src/chrome/browser/download/chrome_download_manager_delegate.cc
+index f02af61..d825665 100644
+--- a/src/chrome/browser/download/chrome_download_manager_delegate.cc
++++ b/src/chrome/browser/download/chrome_download_manager_delegate.cc
+@@ -15,6 +15,7 @@
+ #include "base/functional/bind.h"
+ #include "base/functional/callback.h"
+ #include "base/functional/callback_helpers.h"
++#include "base/logging.h"  // chromium-native (patch 0074)
+ #include "base/memory/ptr_util.h"
+ #include "base/memory/raw_ptr.h"
+ #include "base/memory/weak_ptr.h"
+@@ -1593,6 +1594,45 @@ void ChromeDownloadManagerDelegate::RequestConfirmation(
+   return;
+ 
+ #else   // BUILDFLAG(IS_ANDROID)
++#if defined(OS_WEBOS)
++  // chromium-native (patch 0074): webOS has no file dialog. Desktop Chrome
++  // asks the xdg desktop portal over D-Bus, which webOS lacks, so every
++  // confirmation ended as a silent cancel (issue #44). Answer here instead,
++  // as Android does for Save As:
++  // - "Save link as" (and Save image/video as, a PDF's download button, an
++  //   extension's saveAs) and "Ask where to save each file": keep the path
++  //   Chrome picked, in the download folder. On desktop Chrome reserves it with
++  //   UNIQUIFY, so a taken name already has " (1)" added.
++  // - No space left, folder not writable, name too long: continue as well, so
++  //   the download fails with Chrome's own message ("Disk full", "Insufficient
++  //   permissions", ...) instead of vanishing, and Resume can retry after the
++  //   user frees space.
++  // - A name conflict Chrome could not resolve, or anything else: cancel, as
++  //   before, without overwriting a file.
++  // CONTINUE_WITHOUT_CONFIRMATION means "the user was not asked", so Chrome
++  // keeps its usual warnings for dangerous files.
++  switch (reason) {
++    case DownloadConfirmationReason::SAVE_AS:
++    case DownloadConfirmationReason::PREFERENCE:
++    case DownloadConfirmationReason::TARGET_NO_SPACE:
++    case DownloadConfirmationReason::TARGET_PATH_NOT_WRITEABLE:
++    case DownloadConfirmationReason::NAME_TOO_LONG:
++      LOG(ERROR) << "cn-dl: no file dialog on webOS, using the download "
++                    "folder (reason "
++                 << static_cast<int>(reason) << ")";
++      std::move(callback).Run(
++          DownloadConfirmationResult::CONTINUE_WITHOUT_CONFIRMATION,
++          ui::SelectedFileInfo(suggested_path));
++      return;
++    default:
++      LOG(ERROR) << "cn-dl: no file dialog on webOS, download cancelled "
++                    "(reason "
++                 << static_cast<int>(reason) << ")";
++      std::move(callback).Run(DownloadConfirmationResult::CANCELED,
++                              ui::SelectedFileInfo());
++      return;
++  }
++#endif  // defined(OS_WEBOS)
+   auto trigger_user_takeover = base::BindOnce(
+       [](base::WeakPtr<ChromeDownloadManagerDelegate> download_manager_delegate,
+          const std::string& guid, const base::FilePath& suggested_path,
+diff --git a/src/chrome/browser/download/save_package_file_picker.cc b/src/chrome/browser/download/save_package_file_picker.cc
+index 4f21693..d286e26 100644
+--- a/src/chrome/browser/download/save_package_file_picker.cc
++++ b/src/chrome/browser/download/save_package_file_picker.cc
+@@ -12,6 +12,12 @@
+ #include "base/functional/bind.h"
+ #include "base/i18n/file_util_icu.h"
+ #include "base/strings/utf_string_conversions.h"
++#if defined(OS_WEBOS)
++#include "base/files/file_util.h"  // chromium-native (patch 0074)
++#include "base/logging.h"
++#include "base/strings/stringprintf.h"
++#include "base/task/thread_pool.h"
++#endif
+ #include "build/build_config.h"
+ #include "chrome/browser/download/chrome_download_manager_delegate.h"
+ #include "chrome/browser/download/download_prefs.h"
+@@ -46,6 +52,28 @@ void OnSavePackageDownloadCreated(download::DownloadItem* download) {
+   ChromeDownloadManagerDelegate::DisableSafeBrowsing(download);
+ }
+ 
++#if defined(OS_WEBOS)
++// chromium-native (patch 0074): the first of "name.ext", "name (1).ext", ...
++// "name (100).ext" where neither the file nor the "name (N)_files" folder that
++// "Webpage, complete" writes next to it (SavePackage::OnPathPicked) exists, so
++// a save never overwrites or mixes into an earlier one. Empty if none is free.
++// Touches the disk: call it where blocking is allowed.
++base::FilePath WebosFreeSavePath(const base::FilePath& path) {
++  for (int i = 0; i <= base::kMaxUniqueFiles; ++i) {
++    const base::FilePath candidate =
++        i == 0 ? path
++               : path.InsertBeforeExtensionASCII(base::StringPrintf(" (%d)", i));
++    const base::FilePath files_dir = candidate.DirName().Append(
++        candidate.RemoveExtension().BaseName().value() +
++        FILE_PATH_LITERAL("_files"));
++    if (!base::PathExists(candidate) && !base::PathExists(files_dir)) {
++      return candidate;
++    }
++  }
++  return base::FilePath();
++}
++#endif  // defined(OS_WEBOS)
++
+ // Adds "Webpage, HTML Only" type to FileTypeInfo.
+ void AddHtmlOnlyFileTypeInfo(
+     ui::SelectFileDialog::FileTypeInfo* file_type_info,
+@@ -216,6 +244,36 @@ SavePackageFilePicker::SavePackageFilePicker(
+         suggested_path_copy.ReplaceExtension(default_extension_copy);
+   }
+ 
++#if defined(OS_WEBOS)
++  // chromium-native (patch 0074): webOS has no file dialog (Chrome asks the
++  // xdg desktop portal over D-Bus, which webOS lacks), so "Save page as" did
++  // nothing (issue #44). Save in the folder Chrome suggests (the download
++  // folder) in the format the dialog would have preselected, and add " (1)"
++  // if the name or its "_files" folder is taken, which Chrome's own dialog
++  // would otherwise have asked about. The check touches the disk, so it runs
++  // on a thread that may block; |this| lives until FileSelected() or
++  // FileSelectionCanceled() deletes it.
++  if (g_should_prompt_for_filename) {
++    base::ThreadPool::PostTaskAndReplyWithResult(
++        FROM_HERE, {base::MayBlock(), base::TaskPriority::USER_BLOCKING},
++        base::BindOnce(&WebosFreeSavePath, suggested_path_copy),
++        base::BindOnce(
++            [](SavePackageFilePicker* picker, size_t index,
++               const base::FilePath& path) {
++              if (path.empty()) {
++                LOG(ERROR) << "cn-dl: save page: no free file name";
++                picker->FileSelectionCanceled();
++                return;
++              }
++              LOG(ERROR) << "cn-dl: no file dialog on webOS, saving the page "
++                            "in the download folder";
++              picker->FileSelected(ui::SelectedFileInfo(path),
++                                   static_cast<int>(index));
++            },
++            base::Unretained(this), file_type_index));
++    return;
++  }
++#endif  // defined(OS_WEBOS)
+   if (g_should_prompt_for_filename) {
+     select_file_dialog_ = ui::SelectFileDialog::Create(
+         this, std::make_unique<ChromeSelectFilePolicy>(web_contents));
