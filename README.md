@@ -139,6 +139,12 @@ Reported working by testers:
 How fast it is depends a lot on the model. If you try it on another TV, please report it with the TV compatibility
 issue template, whether it works or not.
 
+## New in 1.1.22
+
+- Downloads no longer vanish when Settings > Downloads > "Ask where to save each file" is on, and "Save link as",
+  "Save image as", a PDF's download button and "Save page as" now work (#44). webOS has no file dialog for apps, so
+  these save straight to the browser's Downloads folder. A file with the same name gets " (1)" added.
+
 ## New in 1.1.21
 
 - Gamepads work on web pages (USB and Bluetooth pads, for example in browser games and cloud gaming sites). While a
@@ -167,13 +173,6 @@ issue template, whether it works or not.
 - Pages use proper fonts: real bold, a serif and a monospace font, and a clearer address bar, instead of LG's TV
   font for everything (thanks [@ViieeS](https://github.com/ViieeS), #22).
 
-## New in 1.1.1
-
-- webOS 4 TVs (2018-2019): hardware video now goes to LG's buffered player, so videos no longer play in short
-  bursts. If video misbehaves, `smp=ndl` in `media.opts` brings back the old way (see [Flags for testing](#flags-for-testing)).
-- Closing the browser no longer crashes on TVs where it did (seen on an LG C1, webOS 6). The crash also made the
-  browser turn the GPU off for every later start (thanks [@ViieeS](https://github.com/ViieeS), #30).
-
 Older versions: [Releases](https://github.com/sarahahzub/WebOS-Chromium/releases).
 
 ## Using it with the remote
@@ -201,6 +200,8 @@ Older versions: [Releases](https://github.com/sarahahzub/WebOS-Chromium/releases
 - Memory: the TV shares its RAM between all running apps (about 630 MB on our test TV), so several heavy tabs get
   slow.
 - Cloudflare checks can take a while on a TV.
+- No file dialog: webOS has none for apps. Downloads and saved pages always go to the browser's Downloads folder,
+  and file uploads, a site's own file pickers and the download location's "Change" button don't work yet.
 - On some TVs, video still stutters a little, and with an eARC sound bar the sound can stay off until you switch
   the TV's sound output once. We're still working on both.
 
