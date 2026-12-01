@@ -3,11 +3,12 @@
 # for a file dialog, webOS has no D-Bus session bus, and Chrome then cancelled without a word. On webOS these now
 # save in the download folder without a dialog. Downloads keep the name Chrome picked (it already adds " (1)" when
 # the name is taken); "Save page as" uses the suggested name in the preselected format, with " (1)" added when the
-# file or its "_files" folder exists. A download that runs out of space, can't write its folder or has too long a
-# name now fails with Chrome's own message instead of vanishing. Other file dialogs (file uploads, a site's file
-# pickers, the download location's "Change" button) still cancel, as before.
+# file or its "_files" folder exists. Resume after "Disk full" now continues instead of cancelling, and a download
+# whose folder isn't writable goes to Chrome's fallback (the home folder) instead of vanishing. Save as always starts
+# in the download folder: with no dialog, Chrome's "last folder chosen" would only ever be such a fallback. Other
+# file dialogs (file uploads, a site's file pickers, the download location's "Change" button) still cancel.
 diff --git a/src/chrome/browser/download/chrome_download_manager_delegate.cc b/src/chrome/browser/download/chrome_download_manager_delegate.cc
-index f02af61..d825665 100644
+index f02af61..dda16fa 100644
 --- a/src/chrome/browser/download/chrome_download_manager_delegate.cc
 +++ b/src/chrome/browser/download/chrome_download_manager_delegate.cc
 @@ -15,6 +15,7 @@
@@ -18,7 +19,7 @@ index f02af61..d825665 100644
  #include "base/memory/ptr_util.h"
  #include "base/memory/raw_ptr.h"
  #include "base/memory/weak_ptr.h"
-@@ -1593,6 +1594,45 @@ void ChromeDownloadManagerDelegate::RequestConfirmation(
+@@ -1593,6 +1594,47 @@ void ChromeDownloadManagerDelegate::RequestConfirmation(
    return;
  
  #else   // BUILDFLAG(IS_ANDROID)
@@ -31,10 +32,12 @@ index f02af61..d825665 100644
 +  //   extension's saveAs) and "Ask where to save each file": keep the path
 +  //   Chrome picked, in the download folder. On desktop Chrome reserves it with
 +  //   UNIQUIFY, so a taken name already has " (1)" added.
-+  // - No space left, folder not writable, name too long: continue as well, so
-+  //   the download fails with Chrome's own message ("Disk full", "Insufficient
-+  //   permissions", ...) instead of vanishing, and Resume can retry after the
-+  //   user frees space.
++  // - Download folder not writable: Chrome has already moved the path to its
++  //   fallback folder (the home folder), so continuing saves there.
++  // - No space left (asked when Resume is pressed after "Disk full"), name
++  //   too long: continue as well, so Resume works once the user has freed
++  //   space, and a download that still can't be written ends with Chrome's
++  //   own message instead of vanishing.
 +  // - A name conflict Chrome could not resolve, or anything else: cancel, as
 +  //   before, without overwriting a file.
 +  // CONTINUE_WITHOUT_CONFIRMATION means "the user was not asked", so Chrome
@@ -64,6 +67,28 @@ index f02af61..d825665 100644
    auto trigger_user_takeover = base::BindOnce(
        [](base::WeakPtr<ChromeDownloadManagerDelegate> download_manager_delegate,
           const std::string& guid, const base::FilePath& suggested_path,
+diff --git a/src/chrome/browser/download/download_prefs.cc b/src/chrome/browser/download/download_prefs.cc
+index 7acab59..536480a 100644
+--- a/src/chrome/browser/download/download_prefs.cc
++++ b/src/chrome/browser/download/download_prefs.cc
+@@ -443,7 +443,17 @@ void DownloadPrefs::SetDownloadPath(const base::FilePath& path) {
+ }
+ 
+ base::FilePath DownloadPrefs::SaveFilePath() const {
++#if defined(OS_WEBOS)
++  // chromium-native (patch 0074): "the folder last chosen in the file
++  // dialog", where Save as, "Ask where to save" and Save page start. webOS
++  // has no file dialog, so nobody chooses one; Chrome only stores where the
++  // last confirmed save went. After a fallback (Downloads not writable, so
++  // the file went to the home folder) that would have sent every later Save
++  // as there too. Always start in the download folder.
++  return DownloadPath();
++#else
+   return SanitizeDownloadTargetPath(*save_file_path_);
++#endif
+ }
+ 
+ void DownloadPrefs::SetSaveFilePath(const base::FilePath& path) {
 diff --git a/src/chrome/browser/download/save_package_file_picker.cc b/src/chrome/browser/download/save_package_file_picker.cc
 index 4f21693..d286e26 100644
 --- a/src/chrome/browser/download/save_package_file_picker.cc
