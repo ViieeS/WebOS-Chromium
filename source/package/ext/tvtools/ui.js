@@ -30,6 +30,13 @@ var TV_GROUPS = [
     options: [["auto", "Auto"], ["h264", "H.264 only"]]
   },
   {
+    id: "screenSaver", title: "Screen saver", section: "video",
+    help: "Auto: the TV's screen saver comes on as usual, but not while a video or sound plays. Off: it doesn't come " +
+      "on while the browser is in front, for players where Auto doesn't notice the video. On an OLED TV a picture that " +
+      "stays still for a long time can burn in, so use Off only while you watch.",
+    options: [["auto", "Auto"], ["off", "Off"]]
+  },
+  {
     id: "discardMinutes", title: "Unload background tabs after", section: "memory",
     help: "Frees memory. An unloaded tab reloads when you open it again. Auto: tabs unused for 30 minutes (10 while Lite mode is " +
       "on), and the least recently used one at once when the TV runs low on memory.",
@@ -56,6 +63,7 @@ function tvAutoText(id, hw, h264hw, lowMem, freeMB, settings) {
     var mb = typeof freeMB === "number" ? " (" + freeMB + " MB free at start)" : "";
     return (lowMem ? "Auto = On" : "Auto = Off") + mb;
   }
+  if (id === "screenSaver") return "Auto = no screen saver while a video or sound plays";
   if (id === "maxRes") return hw ? "Auto = 1080p" : "Auto = 720p";
   if (id === "maxFps") return hw && !h264hw ? "Auto = 60 fps" : "Auto = 30 fps";
   if (id === "codec") return hw && !h264hw ? "Auto = any codec the TV decodes" : "Auto = H.264";
@@ -101,6 +109,8 @@ function tvRender(root, state, opts) {
       row.appendChild(seg);
       var note = tvAutoText(g.id, state.hardware, state.hwH264, state.lowMem, state.freeMB, state.settings);
       if (note && String(state.settings[g.id]) === "auto") row.appendChild(tvEl("div", "hint", note));
+      if (g.id === "screenSaver" && state.settings.screenSaver === "off")
+        row.appendChild(tvEl("div", "hint", "No screen saver while the browser is in front. OLED: mind burn-in."));
       if (g.id === "maxRes" && String(state.settings.maxRes) === "2160")
         row.appendChild(tvEl("div", "hint", "4K may stutter or lag, especially when a video starts."));
       if (g.id === "uaMode" && state.settings.uaMode === "custom") row.appendChild(tvCustomUA(state, opts));

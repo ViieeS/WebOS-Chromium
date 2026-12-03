@@ -56,6 +56,7 @@ Tools off for that site from its toolbar button to see whether it's the cause.
 | Unload background tabs | Auto (default), Never, 5 min, 15 min, 30 min, 1 hour | Frees memory from tabs you haven't looked at. They reload when you open them. Auto: after 30 minutes (10 while Lite mode is on), and the least recently used one at once when the TV has less than 100 MB free. |
 | Maximum open tabs | No limit, 3, 5, 8, 10 | Opening one more tab closes the one you used least recently. |
 | Pause videos in background tabs | Off, On | Pauses a video when you switch tabs. |
+| Screen saver | Auto (default), Off | Auto: the TV's screen saver comes on as usual, but not while a video or sound plays. Off: no screen saver while the browser is in front, for players where Auto doesn't notice the video. On an OLED TV a still picture can burn in, so use Off only while you watch. |
 
 Tabs playing sound and pinned tabs are never unloaded or closed. Auto means up to 1080p60 in any codec the TV's
 decoder supports. On webOS 4, where the decoder only does H.264, Auto means H.264 up to 1080p30.
@@ -139,6 +140,15 @@ Reported working by testers:
 How fast it is depends a lot on the model. If you try it on another TV, please report it with the TV compatibility
 issue template, whether it works or not.
 
+## New in 1.1.24
+
+- Settings > Search engine now offers your country's search engines, for example Google, DuckDuckGo, Brave, Bing and
+  Ecosia in the US and the UK. Before, every TV got Chromium's list for an unknown country: Google, Bing and Yahoo.
+  The browser takes the country from the TV's Settings > General > Location. webOS 4 doesn't give apps the country,
+  so there it offers the US list, which also has DuckDuckGo and Brave.
+- TV Tools has a Screen saver setting (#45). Auto works as before: the TV's screen saver doesn't come on while a video
+  or sound plays. Off keeps it away while the browser is in front, for players where Auto doesn't notice the video.
+
 ## New in 1.1.23
 
 - Downloads no longer vanish when Settings > Downloads > "Ask where to save each file" is on, and "Save link as",
@@ -167,15 +177,6 @@ issue template, whether it works or not.
 - With less than 200 MB free, the browser trims its caches every 3 minutes (not while a video plays), instead of
   waiting until memory is almost gone.
 - TV Tools 2.5.0.
-
-## New in 1.1.5
-
-- Full screen (F11, the menu's full screen button, or a site's own full screen button) no longer goes back to the
-  normal window by itself a few seconds later. It happened on some TVs, for example webOS 6 (#39).
-- Pages use proper fonts: real bold, a serif and a monospace font, and a clearer address bar, instead of LG's TV
-  font for everything (thanks [@ViieeS](https://github.com/ViieeS), #22).
-
-Older versions: [Releases](https://github.com/sarahahzub/WebOS-Chromium/releases).
 
 ## Using it with the remote
 
