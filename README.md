@@ -145,7 +145,7 @@ issue template, whether it works or not.
 - Settings > Search engine now offers your country's search engines, for example Google, DuckDuckGo, Brave, Bing and
   Ecosia in the US and the UK. Before, every TV got Chromium's list for an unknown country: Google, Bing and Yahoo.
   The browser takes the country from the TV's Settings > General > Location. webOS 4 doesn't give apps the country,
-  so there the list stays as before.
+  so there it offers the US list, which also has DuckDuckGo and Brave.
 - TV Tools has a Screen saver setting (#45). Auto works as before: the TV's screen saver doesn't come on while a video
   or sound plays. Off keeps it away while the browser is in front, for players where Auto doesn't notice the video.
 

@@ -27,8 +27,8 @@ mkdir -p "$S/profile" "$S/cache"
 # (smartServiceCountryCode2 is a service region on some TVs, "EU7" on a webOS 4.4 set to the UK). Chrome gets the
 # alpha-2 code with --search-engine-choice-country (below), and rebuilds its list when the country changes. The call
 # takes 0.2-0.9 s, so it runs now, in the background, while the rest of this script runs; the answer is also kept in
-# $S/country for the next start. Only a start without that file waits for the answer (at most 2 s). The outcome goes
-# to $T/country.txt.
+# $S/country for the next start. Only a start without that file waits for the answer (at most 2 s). Without a country
+# (webOS 4.4) Chrome gets the US list (see below). The outcome goes to $T/country.txt.
 CQ=$T/country.reply
 rm -f "$CQ"
 ISO3="ABWAW AFGAF AGOAO AIAAI ALAAX ALBAL ANDAD AREAE ARGAR ARMAM ASMAS ATAAQ ATFTF ATGAG AUSAU AUTAT AZEAZ BDIBI BELBE BENBJ BESBQ BFABF BGDBD BGRBG BHRBH BHSBS BIHBA BLMBL BLRBY BLZBZ BMUBM BOLBO BRABR BRBBB BRNBN BTNBT BVTBV BWABW CAFCF CANCA CCKCC CHECH CHLCL CHNCN CIVCI CMRCM CODCD COGCG COKCK COLCO COMKM CPVCV CRICR CUBCU CUWCW CXRCX CYMKY CYPCY CZECZ DEUDE DJIDJ DMADM DNKDK DOMDO DZADZ ECUEC EGYEG ERIER ESHEH ESPES ESTEE ETHET FINFI FJIFJ FLKFK FRAFR FROFO FSMFM GABGA GBRGB GEOGE GGYGG GHAGH GIBGI GINGN GLPGP GMBGM GNBGW GNQGQ GRCGR GRDGD GRLGL GTMGT GUFGF GUMGU GUYGY HKGHK HMDHM HNDHN HRVHR HTIHT HUNHU IDNID IMNIM INDIN IOTIO IRLIE IRNIR IRQIQ ISLIS ISRIL ITAIT JAMJM JEYJE JORJO JPNJP KAZKZ KENKE KGZKG KHMKH KIRKI KNAKN KORKR KWTKW LAOLA LBNLB LBRLR LBYLY LCALC LIELI LKALK LSOLS LTULT LUXLU LVALV MACMO MAFMF MARMA MCOMC MDAMD MDGMG MDVMV MEXMX MHLMH MKDMK MLIML MLTMT MMRMM MNEME MNGMN MNPMP MOZMZ MRTMR MSRMS MTQMQ MUSMU MWIMW MYSMY MYTYT NAMNA NCLNC NERNE NFKNF NGANG NICNI NIUNU NLDNL NORNO NPLNP NRUNR NZLNZ OMNOM PAKPK PANPA PCNPN PERPE PHLPH PLWPW PNGPG POLPL PRIPR PRKKP PRTPT PRYPY PSEPS PYFPF QATQA REURE ROURO RUSRU RWARW SAUSA SDNSD SENSN SGPSG SGSGS SHNSH SJMSJ SLBSB SLESL SLVSV SMRSM SOMSO SPMPM SRBRS SSDSS STPST SURSR SVKSK SVNSI SWESE SWZSZ SXMSX SYCSC SYRSY TCATC TCDTD TGOTG THATH TJKTJ TKLTK TKMTM TLSTL TONTO TTOTT TUNTN TURTR TUVTV TWNTW TZATZ UGAUG UKRUA UMIUM URYUY USAUS UZBUZ VATVA VCTVC VENVE VGBVG VIRVI VNMVN VUTVU WLFWF WSMWS YEMYE ZAFZA ZMBZM ZWEZW"
@@ -437,13 +437,12 @@ if [ -x "$B/chrome" ]; then
 		done
 		CC=$(cc_of "$CQ"); CC_FROM="settings service, waited"
 	fi
-	COUNTRY=
-	if [ -n "$CC" ]; then
-		COUNTRY=--search-engine-choice-country=$CC
-		echo "country $CC ($CC_FROM)" > "$T/country.txt"
-	else
-		echo "country unknown, Chrome's list for an unknown country: $(tr -d '\n' < "$CQ" 2>/dev/null | cut -c1-200)" > "$T/country.txt"
-	fi
+	# No country (webOS 4.4 refuses the call from apps): the US list (Google, DuckDuckGo, Brave, Bing, Ecosia) instead of
+	# Chrome's list for an unknown country (Google, Bing, Yahoo). Every list with DuckDuckGo and Brave is a country's;
+	# the US is outside the EEA, so Chrome shows no search engine choice screen.
+	[ -n "$CC" ] || { CC=US; CC_FROM="the TV gives no country: the US list, $(tr -d '\n' < "$CQ" 2>/dev/null | cut -c1-120)"; }
+	COUNTRY=--search-engine-choice-country=$CC
+	echo "country $CC ($CC_FROM)" > "$T/country.txt"
 	# Screen saver: patch 0049 writes the number of playing media sessions to $CN_PLAYSTATE_FILE; the launcher's screen
 	# saver guard answers webOS's screen saver requests from it.
 	export CN_PLAYSTATE_FILE=$T/playstate
