@@ -140,6 +140,11 @@ Reported working by testers:
 How fast it is depends a lot on the model. If you try it on another TV, please report it with the TV compatibility
 issue template, whether it works or not.
 
+## New in 1.1.25
+
+- TV Tools' Screen saver Off now stays on while the browser starts. In 1.1.24 it was off for the first 20-25
+  seconds after each start.
+
 ## New in 1.1.24
 
 - Settings > Search engine now offers your country's search engines, for example Google, DuckDuckGo, Brave, Bing and
