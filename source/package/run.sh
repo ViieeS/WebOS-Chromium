@@ -354,6 +354,29 @@ if [ -x "$B/chrome" ]; then
 	grep -q 'js=full' "$T/media.opts" 2>/dev/null && LOWMEM=false
 	JS_LITE=
 	case "$LITE_SET" in on) JS_LITE=" --lite-mode" ;; auto) [ $LOWMEM = true ] && JS_LITE=" --lite-mode" ;; esac
+	# Screen saver (TV Tools 2.6.0, issue #45): "Off" keeps the TV's screen saver away while the browser is open. The
+	# launcher's screen saver guard reads $T/keepscreen.json. It starts with the saved setting (TV Tools' storage, read as
+	# for Lite mode above: every save holds all settings), and TV Tools changes it while the browser runs through the
+	# launcher as its native messaging host (bin/run, cnrun.c tvtools_host; host manifest below). TV Tools reads the
+	# file back through $EXT/keepscreen.json.
+	KEEP=false
+	for f in $(cd "$LX" 2>/dev/null && ls -t -- *.log *.ldb 2>/dev/null); do
+		PICK="tail -n 1"; case "$f" in *.ldb) PICK="head -n 1" ;; esac
+		grep -a -q -E '"lite":' "$LX/$f" 2>/dev/null || continue   # the newest file with saved settings
+		v=$(grep -a -o -E '"screenSaver":"(auto|off)"' "$LX/$f" 2>/dev/null | $PICK)
+		[ "$v" = '"screenSaver":"off"' ] && KEEP=true
+		break
+	done
+	echo "{\"keepScreenOn\": $KEEP}" > "$T/keepscreen.json"
+	ln -sf "$T/keepscreen.json" "$EXT/keepscreen.json" 2>/dev/null
+	# Chrome looks for native messaging hosts in <user data dir>/NativeMessagingHosts. Only with the launcher as bin/run
+	# (bin/run.sh present); the old layout has run.sh there.
+	if [ -f "$D/bin/run.sh" ]; then
+		NMH=$S/profile/NativeMessagingHosts
+		NMJ="{\"name\": \"io.github.sarahahzub.tvtools\", \"description\": \"TV Tools: the app's launcher (screen saver setting)\", \"path\": \"$D/bin/run\", \"type\": \"stdio\", \"allowed_origins\": [\"chrome-extension://$TVT/\"]}"
+		mkdir -p "$NMH" 2>/dev/null
+		[ "$(cat "$NMH/io.github.sarahahzub.tvtools.json" 2>/dev/null)" = "$NMJ" ] || echo "$NMJ" > "$NMH/io.github.sarahahzub.tvtools.json" 2>/dev/null
+	fi
 	echo "lite setting $LITE_SET, ${FREE} MB free at start, V8 lite mode $([ -n "$JS_LITE" ] && echo on || echo off)" > "$T/lite.txt"
 	HWJ="{\"hardware\": $HW, \"h264\": $H264, \"lowmem\": $LOWMEM, \"freeMB\": $FREE}"
 	[ "$(cat "$EXT/hw.json" 2>/dev/null)" = "$HWJ" ] || echo "$HWJ" > "$EXT/hw.json" 2>/dev/null

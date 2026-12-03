@@ -56,6 +56,7 @@ Tools off for that site from its toolbar button to see whether it's the cause.
 | Unload background tabs | Auto (default), Never, 5 min, 15 min, 30 min, 1 hour | Frees memory from tabs you haven't looked at. They reload when you open them. Auto: after 30 minutes (10 while Lite mode is on), and the least recently used one at once when the TV has less than 100 MB free. |
 | Maximum open tabs | No limit, 3, 5, 8, 10 | Opening one more tab closes the one you used least recently. |
 | Pause videos in background tabs | Off, On | Pauses a video when you switch tabs. |
+| Screen saver | Auto (default), Off | Auto: the TV's screen saver comes on as usual, but not while a video or sound plays. Off: no screen saver while the browser is open, for players where Auto doesn't notice the video. On an OLED TV a still picture can burn in, so use Off only while you watch. |
 
 Tabs playing sound and pinned tabs are never unloaded or closed. Auto means up to 1080p60 in any codec the TV's
 decoder supports. On webOS 4, where the decoder only does H.264, Auto means H.264 up to 1080p30.

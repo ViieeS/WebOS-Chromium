@@ -1429,7 +1429,8 @@ static int write_verdict(const char *path, const char *v) {
 // only honours answers sent on the same luna connection that registered (as Kodi does), with clientName = the app id
 // and the request's timestamp. This child does that: one luna handle (libhelpers if present,
 // else its own: anonymous, then a com.webos.media.client.* name), subscribe, and on every request answer
-// ack false while $tdir/playstate (patch 0049: playing media sessions) is above 0, ack true otherwise.
+// ack false while $tdir/playstate (patch 0049: playing media sessions) is above 0, or while TV Tools' "Screen saver"
+// setting is Off ($tdir/keepscreen.json, tvtools_host), ack true otherwise.
 // Lines go to media.log as "screensaver: ...". It ends when the launcher ends.
 typedef struct LSHandle LSHandle; typedef struct LSMessage LSMessage;
 typedef struct { int error_code; char *message; const char *file; int line; const char *func; char pad[64]; } SSErr;
@@ -1441,7 +1442,7 @@ static bool (*ss_err_init)(void *); static void (*ss_err_free)(void *); static c
 static int (*ss_hcall)(const char *, const char *, SSHCtx *); static const char *(*ss_hmsg)(LSMessage *);
 static int (*ss_hunreg)(SSHCtx *); static bool (*ss_cancel)(LSHandle *, unsigned long, void *);
 static SSHCtx *ss_sub_ctx; static unsigned long ss_sub_tok; static int ss_registered;
-static LSHandle *ss_bus; static int ss_via_helper, ss_logged; static char ss_state[700], ss_client[200];
+static LSHandle *ss_bus; static int ss_via_helper, ss_logged; static char ss_state[700], ss_keep[700], ss_client[200];
 #define SSL(...) do { if (ss_logged++ < 120) L("screensaver: " __VA_ARGS__); } while (0)
 static void ss_err_reset(SSErr *e) { if (ss_err_free && e->message) ss_err_free(e); memset(e, 0, sizeof *e); if (ss_err_init) ss_err_init(e); }
 static const char *ss_text(LSMessage *m) { const char *p = ss_via_helper ? ss_hmsg(m) : ss_payload(m); return p ? p : ""; }
@@ -1465,16 +1466,25 @@ static int ss_send(const char *uri, const char *payload, SSFilter cb, int multip
 // Register only while media plays (as Kodi: Inhibit at playback start, Uninhibit at stop): webOS 4 never sends a
 // request while a client is registered, so an always-on registration would also keep the screen saver away on pause.
 // Playing -> register (and answer ack false); stopped or paused for 3 s -> cancel, webOS runs its normal timer.
+// TV Tools' "Screen saver: Off" counts as playing for as long as it is set.
 static int ss_playing(void) {
   int playing = 0; FILE *f = fopen(ss_state, "r"); if (f) { if (fscanf(f, "%d", &playing) != 1) playing = 0; fclose(f); }
   return playing;
 }
+// 1 while TV Tools' "Screen saver" setting is Off: keepscreen.json says true
+static int ss_keep_on(void) {
+  char b[128]; FILE *f = fopen(ss_keep, "r"); if (!f) return 0;
+  size_t n = fread(b, 1, sizeof b - 1, f); fclose(f); b[n] = 0;
+  return strstr(b, "true") != NULL;
+}
+// what keeps the screen saver away now: 0 nothing, 1 media playing, 2 TV Tools' setting
+static int ss_reason(void) { return ss_playing() > 0 ? 1 : ss_keep_on() ? 2 : 0; }
 static void ss_unregister(void) {
   if (!ss_registered) return;
   if (ss_via_helper) { if (ss_sub_ctx && ss_hunreg) ss_hunreg(ss_sub_ctx); ss_sub_ctx = NULL; }  // ctx leaked on purpose
   else if (ss_sub_tok && ss_cancel) { SSErr e; memset(&e, 0, sizeof e); if (ss_err_init) ss_err_init(&e); ss_cancel(ss_bus, ss_sub_tok, &e); ss_err_reset(&e); ss_sub_tok = 0; }
   ss_registered = 0;
-  SSL("unregistered (nothing playing)");
+  SSL("unregistered (nothing playing, screen saver allowed)");
 }
 static bool ss_on_request(LSHandle *h, LSMessage *m, void *u) {
   (void)h; (void)u;
@@ -1487,10 +1497,10 @@ static bool ss_on_request(LSHandle *h, LSMessage *m, void *u) {
   if (*t == '"') { ts[n++] = *t++; while (*t && *t != '"' && n < sizeof ts - 2) ts[n++] = *t++; if (*t == '"') ts[n++] = '"'; }
   else while ((*t >= '0' && *t <= '9') && n < sizeof ts - 1) ts[n++] = *t++;
   ts[n] = 0; if (!n) return true;
-  int playing = ss_playing();
+  int why = ss_reason();
   char resp[400];
-  snprintf(resp, sizeof resp, "{\"clientName\":\"%s\",\"ack\":%s,\"timestamp\":%s}", ss_client, playing > 0 ? "false" : "true", ts);
-  SSL("answer %s (playing %d)", resp, playing);
+  snprintf(resp, sizeof resp, "{\"clientName\":\"%s\",\"ack\":%s,\"timestamp\":%s}", ss_client, why ? "false" : "true", ts);
+  SSL("answer %s (%s)", resp, why == 1 ? "media playing" : why == 2 ? "TV Tools: screen saver off" : "nothing playing");
   ss_send("luna://com.webos.service.tvpower/power/responseScreenSaverRequest", resp, ss_drop, 0);
   return true;
 }
@@ -1504,6 +1514,7 @@ static void screensaver_guard(const char *tdir) {
   signal(SIGCHLD, SIG_DFL); signal(SIGTERM, SIG_DFL); signal(SIGINT, SIG_DFL); signal(SIGHUP, SIG_DFL);
   pid_t parent = getppid();
   snprintf(ss_state, sizeof ss_state, "%s/playstate", tdir);
+  snprintf(ss_keep, sizeof ss_keep, "%s/keepscreen.json", tdir);
   snprintf(ss_client, sizeof ss_client, "%s", app_id);
   void *G = dlopen("libglib-2.0.so.0", RTLD_NOW);
   void *ctx = NULL; int (*iter)(void *, int) = NULL;
@@ -1539,19 +1550,23 @@ static void screensaver_guard(const char *tdir) {
     ss_err_reset(&e);
   }
   char reg[300]; snprintf(reg, sizeof reg, "{\"subscribe\":true,\"clientName\":\"%s\"}", ss_client);
-  int idle_ticks = 0, tick = 0;
+  int idle_ticks = 0, tick = 0, last_why = 0;
   while (getppid() == parent) {
     if (iter && ctx) { for (int n = 0; n < 16 && iter(ctx, 0); n++) {} }
     if (++tick % 10 == 0) {  // once a second
-      if (ss_playing() > 0) {
+      int why = ss_reason();
+      if (why) {
         idle_ticks = 0;
         if (!ss_registered) {
           if (ss_send("luna://com.webos.service.tvpower/power/registerScreenSaverRequest", reg, ss_on_register, 1)) {
-            ss_registered = 1; SSL("registered (media playing)");
+            ss_registered = 1; SSL("registered (%s)", why == 1 ? "media playing" : "TV Tools: screen saver off");
           }
+        } else if (why != last_why) {
+          SSL("still registered (%s)", why == 1 ? "media playing" : "TV Tools: screen saver off");
         }
+        last_why = why;
       } else if (ss_registered && ++idle_ticks >= 3) {
-        ss_unregister();
+        ss_unregister(); last_why = 0;
       }
     }
     usleep(100 * 1000);
@@ -1559,6 +1574,55 @@ static void screensaver_guard(const char *tdir) {
   ss_unregister();
   _exit(0);
 }
+// TV TOOLS' NATIVE MESSAGING HOST (TV Tools 2.6.0, "Screen saver: Off", issue #45). Chrome starts bin/run with the
+// extension's origin as its argument when TV Tools calls chrome.runtime.sendNativeMessage (host manifest from run.sh in
+// <profile>/NativeMessagingHosts). One message on stdin (uint32 length in host byte order + JSON):
+// {"keepScreenOn": true|false} -> $tdir/keepscreen.json, which the screen saver guard reads, and TV Tools reads back
+// through a link in its own folder. The answer is the file's new content. Then this process ends.
+#define TVTOOLS_ORIGIN "chrome-extension://ikkplgnegbekkbamfelhaeahnaddgnma/"
+static int read_full(int fd, void *buf, size_t n) {
+  size_t got = 0;
+  while (got < n) {
+    ssize_t r = read(fd, (char *)buf + got, n - got);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) return 0;
+    got += (size_t)r;
+  }
+  return 1;
+}
+static int write_full(int fd, const void *buf, size_t n) {
+  size_t put = 0;
+  while (put < n) {
+    ssize_t r = write(fd, (const char *)buf + put, n - put);
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) return 0;
+    put += (size_t)r;
+  }
+  return 1;
+}
+static int tvtools_reply(const char *json) {
+  uint32_t n = (uint32_t)strlen(json);
+  return write_full(1, &n, sizeof n) && write_full(1, json, n) ? 0 : 1;
+}
+static int tvtools_host(const char *tdir, const char *origin) {
+  if (strcmp(origin, TVTOOLS_ORIGIN)) return tvtools_reply("{\"error\":\"not TV Tools\"}");
+  uint32_t n = 0; char msg[1024];
+  if (!read_full(0, &n, sizeof n) || n == 0 || n >= sizeof msg || !read_full(0, msg, n)) return 1;
+  msg[n] = 0;
+  const char *k = strstr(msg, "\"keepScreenOn\"");
+  if (k) { k = strchr(k + 14, ':'); if (k) { k++; while (*k == ' ' || *k == '\t' || *k == '\n' || *k == '\r') k++; } }
+  if (!k || (strncmp(k, "true", 4) && strncmp(k, "false", 5))) return tvtools_reply("{\"error\":\"unknown message\"}");
+  const char *v = *k == 't' ? "{\"keepScreenOn\": true}" : "{\"keepScreenOn\": false}";
+  char path[700], tmp[720];
+  snprintf(path, sizeof path, "%s/keepscreen.json", tdir);
+  snprintf(tmp, sizeof tmp, "%s.%d", path, (int)getpid());
+  FILE *f = fopen(tmp, "w");
+  int ok = f && fprintf(f, "%s\n", v) > 0;
+  if (f && fclose(f)) ok = 0;
+  if (!ok || rename(tmp, path)) { unlink(tmp); return tvtools_reply("{\"error\":\"keepscreen.json not written\"}"); }
+  return tvtools_reply(v);
+}
+
 // SIGUSR1 / SIGUSR2 come from Chrome (patch 0057, which finds us through CN_LAUNCHER_PID): show "Press Back again to
 // exit", and end the app (Chrome quit; if it is still running 3 s later it gets SIGTERM, after 8 s SIGKILL).
 static volatile sig_atomic_t got_chld, got_term, got_toast, got_quit;
@@ -1579,7 +1643,11 @@ int main(int argc, char **argv) {
   char tmp[512]; snprintf(tmp, sizeof tmp, "%s", ad);
   app_id = strdup(basename(tmp));
   char tdir[600], sock[700], logp[700], script[700];
-  snprintf(tdir, sizeof tdir, "/tmp/%s", app_id); mkdir(tdir, 0700);
+  snprintf(tdir, sizeof tdir, "/tmp/%s", app_id);
+  // Chrome starts bin/run as TV Tools' native messaging host (run.sh writes the host manifest): one message, then exit.
+  // Before anything else here, so the running launcher's media.log isn't truncated.
+  if (argc > 1 && !strncmp(argv[1], "chrome-extension://", 19)) return tvtools_host(tdir, argv[1]);
+  mkdir(tdir, 0700);
   snprintf(logp, sizeof logp, "%s/media.log", tdir); lg = fopen(logp, "w");
   crumb_setup();
   snprintf(sock, sizeof sock, "%s/media.sock", tdir);

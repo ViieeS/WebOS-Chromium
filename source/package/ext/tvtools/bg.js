@@ -1,5 +1,5 @@
-// TV Tools background worker: hardware-video flag from the launcher, the user agent rule, tab unloading and the
-// tab limit.
+// TV Tools background worker: hardware-video flag from the launcher, the user agent rule, tab unloading, the tab
+// limit and the screen saver setting.
 "use strict";
 importScripts("settings.js");
 
@@ -90,12 +90,39 @@ chrome.runtime.onMessage.addListener(function (msg, sender) {
   }).catch(function (e) { console.warn("TV Tools: Cloudflare challenge", e); });
 });
 
-tvLoad().then(function (r) { applyUserAgent(r.settings); });
+// SCREEN SAVER (2.6.0, issue #45): "Off" keeps the TV's screen saver away while the browser is open. The launcher's
+// screen saver guard reads keepscreen.json ({"keepScreenOn": true|false}; run.sh links it into this folder and sets it
+// from the saved setting when the browser starts). While the browser runs, TV Tools changes it through the launcher,
+// which Chrome starts as this extension's native messaging host. Checked when the worker starts, when the setting
+// changes and with every unload check (30 s); after a failed message, again after 5 minutes.
+var TV_HOST = "io.github.sarahahzub.tvtools", hostFailedAt = 0;
+function syncScreenSaver(s) {
+  var want = s.screenSaver === "off";
+  return fetch(chrome.runtime.getURL("keepscreen.json"), { cache: "no-store" })
+    .then(function (r) { return r.json(); })
+    .then(function (j) { return j.keepScreenOn === true; }, function () { return null; })
+    .then(function (have) {
+      if (have === want || (have === null && !want)) return;   // no file and nothing to keep away: nothing to do
+      if (hostFailedAt && Date.now() - hostFailedAt < 300000) return;
+      return chrome.runtime.sendNativeMessage(TV_HOST, { keepScreenOn: want }).then(function (r) {
+        if (!r || r.keepScreenOn !== want) throw new Error(JSON.stringify(r));
+        hostFailedAt = 0;
+      });
+    })
+    .catch(function (e) { hostFailedAt = Date.now(); console.warn("TV Tools: screen saver setting", e); });
+}
+
+tvLoad().then(function (r) { applyUserAgent(r.settings); syncScreenSaver(r.settings); });
+chrome.runtime.onStartup.addListener(function () {
+  tvLoad().then(function (r) { syncScreenSaver(r.settings); });
+});
 chrome.storage.onChanged.addListener(function (c, area) {
   if (area !== "local" || !c.settings) return;
   var s = Object.assign({}, TV_DEFAULTS, c.settings.newValue || {});
   applyUserAgent(s);
   enforceTabLimit(s, -1);
+  hostFailedAt = 0;   // a change by the user is always tried
+  syncScreenSaver(s);
 });
 chrome.tabs.onCreated.addListener(function (tab) {
   tvLoad().then(function (r) { enforceTabLimit(r.settings, tab.id); });
@@ -118,6 +145,7 @@ chrome.alarms.create("tvtools-discard", { periodInMinutes: 0.5 });
 chrome.alarms.onAlarm.addListener(function (alarm) {
   if (alarm.name !== "tvtools-discard") return;
   tvLoad().then(function (r) {
+    syncScreenSaver(r.settings);
     var d = tvDiscard(r.settings, r.lowMem);
     if (d.minutes <= 0 && !d.onLowMemory) return;
     return Promise.all([chrome.tabs.query({}), d.onLowMemory ? tvAvailableMB() : null]).then(function (res) {
