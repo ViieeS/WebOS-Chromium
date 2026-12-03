@@ -20,6 +20,28 @@ done
 [ -n "$S" ] || for c in "$D/data" "/media/developer/$ID"; do w "$c" && { S=$c; break; }; done
 [ -n "$S" ] || S=$T
 mkdir -p "$S/profile" "$S/cache"
+# Search engines: Chrome on Linux takes the country for its search engine list from Google's variations service, which
+# a Chromium build doesn't use, so it offered its list for an unknown country (Google, Bing, Yahoo). The TV's country
+# (Settings > General > Location) comes from LG's settings service. From the app's jail it answers one key per call
+# (two keys: "Access denied"; webOS 4.4 refuses the call). "country" is ISO 3166 alpha-3 on every version checked
+# (smartServiceCountryCode2 is a service region on some TVs, "EU7" on a webOS 4.4 set to the UK). Chrome gets the
+# alpha-2 code with --search-engine-choice-country (below), and rebuilds its list when the country changes. The call
+# takes 0.2-0.9 s, so it runs now, in the background, while the rest of this script runs; the answer is also kept in
+# $S/country for the next start. Only a start without that file waits for the answer (at most 2 s). The outcome goes
+# to $T/country.txt.
+CQ=$T/country.reply
+rm -f "$CQ"
+ISO3="ABWAW AFGAF AGOAO AIAAI ALAAX ALBAL ANDAD AREAE ARGAR ARMAM ASMAS ATAAQ ATFTF ATGAG AUSAU AUTAT AZEAZ BDIBI BELBE BENBJ BESBQ BFABF BGDBD BGRBG BHRBH BHSBS BIHBA BLMBL BLRBY BLZBZ BMUBM BOLBO BRABR BRBBB BRNBN BTNBT BVTBV BWABW CAFCF CANCA CCKCC CHECH CHLCL CHNCN CIVCI CMRCM CODCD COGCG COKCK COLCO COMKM CPVCV CRICR CUBCU CUWCW CXRCX CYMKY CYPCY CZECZ DEUDE DJIDJ DMADM DNKDK DOMDO DZADZ ECUEC EGYEG ERIER ESHEH ESPES ESTEE ETHET FINFI FJIFJ FLKFK FRAFR FROFO FSMFM GABGA GBRGB GEOGE GGYGG GHAGH GIBGI GINGN GLPGP GMBGM GNBGW GNQGQ GRCGR GRDGD GRLGL GTMGT GUFGF GUMGU GUYGY HKGHK HMDHM HNDHN HRVHR HTIHT HUNHU IDNID IMNIM INDIN IOTIO IRLIE IRNIR IRQIQ ISLIS ISRIL ITAIT JAMJM JEYJE JORJO JPNJP KAZKZ KENKE KGZKG KHMKH KIRKI KNAKN KORKR KWTKW LAOLA LBNLB LBRLR LBYLY LCALC LIELI LKALK LSOLS LTULT LUXLU LVALV MACMO MAFMF MARMA MCOMC MDAMD MDGMG MDVMV MEXMX MHLMH MKDMK MLIML MLTMT MMRMM MNEME MNGMN MNPMP MOZMZ MRTMR MSRMS MTQMQ MUSMU MWIMW MYSMY MYTYT NAMNA NCLNC NERNE NFKNF NGANG NICNI NIUNU NLDNL NORNO NPLNP NRUNR NZLNZ OMNOM PAKPK PANPA PCNPN PERPE PHLPH PLWPW PNGPG POLPL PRIPR PRKKP PRTPT PRYPY PSEPS PYFPF QATQA REURE ROURO RUSRU RWARW SAUSA SDNSD SENSN SGPSG SGSGS SHNSH SJMSJ SLBSB SLESL SLVSV SMRSM SOMSO SPMPM SRBRS SSDSS STPST SURSR SVKSK SVNSI SWESE SWZSZ SXMSX SYCSC SYRSY TCATC TCDTD TGOTG THATH TJKTJ TKLTK TKMTM TLSTL TONTO TTOTT TUNTN TURTR TUVTV TWNTW TZATZ UGAUG UKRUA UMIUM URYUY USAUS UZBUZ VATVA VCTVC VENVE VGBVG VIRVI VNMVN VUTVU WLFWF WSMWS YEMYE ZAFZA ZMBZM ZWEZW"
+# the alpha-2 code from a settings answer in $1, or nothing
+cc_of() {
+	c3=$(sed -n 's/.*"country" *: *"\([A-Z][A-Z][A-Z]\)".*/\1/p' "$1" 2>/dev/null | head -n 1)
+	[ -n "$c3" ] && echo " $ISO3 " | sed -n "s/.* $c3\([A-Z][A-Z]\) .*/\1/p"
+}
+# luna-send-pub ends when its stdin closes, so a sleep holds it open until the answer (-w: at most 2.5 s)
+( sleep 3 | luna-send-pub -n 1 -w 2500 luna://com.webos.service.settings/getSystemSettings \
+	'{"category":"option","keys":["country"]}' > "$CQ" 2>&1
+  c=$(cc_of "$CQ")
+  [ -n "$c" ] && [ "$(cat "$S/country" 2>/dev/null)" != "$c" ] && echo "$c" > "$S/country" ) </dev/null >/dev/null 2>&1 &
 # one-time move of a profile made by older versions in /tmp
 [ "$S" != "$T" ] && [ -d "$T/profile/Default" ] && [ ! -d "$S/profile/Default" ] && cp -a "$T/profile/." "$S/profile/" && rm -rf "$T/profile"
 # after the move: cp -a copies the RAM profile's own mode (755) onto the folder
@@ -302,7 +324,7 @@ if [ -x "$B/chrome" ]; then
 		rm -rf "$CL.prev"; [ -d "$CL" ] && mv "$CL" "$CL.prev"; mkdir -p "$CL"
 		( save() {
 			tail -n 400 "$T/browser.log" > "$CL/browser.log" 2>/dev/null; cp -f "$T/media.log" "$CL/media.log" 2>/dev/null
-			cp -f "$T/mem.txt" "$CL/mem.txt" 2>/dev/null; cp -f "$T/guard.log" "$CL/guard.log" 2>/dev/null; cp -f "$T/session.txt" "$CL/session.txt" 2>/dev/null
+			cp -f "$T/mem.txt" "$CL/mem.txt" 2>/dev/null; cp -f "$T/guard.log" "$CL/guard.log" 2>/dev/null; cp -f "$T/session.txt" "$CL/session.txt" 2>/dev/null; cp -f "$T/country.txt" "$CL/country.txt" 2>/dev/null
 		  }
 		  : > "$T/mem.txt"; m=0
 		  while sleep 60; do
@@ -404,6 +426,24 @@ if [ -x "$B/chrome" ]; then
 		mkdir -p "$T/pulse"
 		export PULSE_SERVER=unix:/var/run/pulse/native PULSE_RUNTIME_PATH=$T/pulse
 	fi
+	# Search engines (see the country call at the top): this start's answer if it is there, else the one kept from the
+	# last start; with neither (the first start), wait for the answer up to 2 s.
+	CC=$(cc_of "$CQ"); CC_FROM="settings service"
+	[ -n "$CC" ] || { CC=$(sed -n '1s/^\([A-Z][A-Z]\)$/\1/p' "$S/country" 2>/dev/null); CC_FROM="kept from the last start"; }
+	if [ -z "$CC" ]; then
+		n=0 st=0.1; sleep $st 2>/dev/null || st=1
+		while [ -z "$CC" ] && [ $n -lt 20 ] && ! grep -q '"returnValue"' "$CQ" 2>/dev/null; do
+			sleep $st; n=$((n + 1)); [ "$st" = 1 ] && n=$((n + 9))
+		done
+		CC=$(cc_of "$CQ"); CC_FROM="settings service, waited"
+	fi
+	COUNTRY=
+	if [ -n "$CC" ]; then
+		COUNTRY=--search-engine-choice-country=$CC
+		echo "country $CC ($CC_FROM)" > "$T/country.txt"
+	else
+		echo "country unknown, Chrome's list for an unknown country: $(tr -d '\n' < "$CQ" 2>/dev/null | cut -c1-200)" > "$T/country.txt"
+	fi
 	# Screen saver: patch 0049 writes the number of playing media sessions to $CN_PLAYSTATE_FILE; the launcher's screen
 	# saver guard answers webOS's screen saver requests from it.
 	export CN_PLAYSTATE_FILE=$T/playstate
@@ -441,7 +481,7 @@ if [ -x "$B/chrome" ]; then
 		--password-store=basic --autoplay-policy=no-user-gesture-required \
 		--enable-neva-ime --enable-spatial-navigation --hide-crash-restore-bubble --start-maximized --lang=en-US \
 		--force-device-scale-factor=1.5 --window-size=1920,1080 --window-position=0,0 \
-		$GPU_OFF $FULL $EXTRA "$@" ${URL:+"$URL"} > "$T/browser.log" 2>&1
+		$GPU_OFF $FULL $COUNTRY $EXTRA "$@" ${URL:+"$URL"} > "$T/browser.log" 2>&1
 fi
 echo "browser/chrome is missing or not executable" > "$T/start-check.log"
 exit 1
