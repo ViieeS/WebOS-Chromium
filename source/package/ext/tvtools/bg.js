@@ -97,16 +97,28 @@ chrome.runtime.onMessage.addListener(function (msg, sender) {
 // changes and with every unload check (30 s); after a failed message, again after 5 minutes.
 // Only while the browser is in front: on webOS 4 and 5 the browser keeps running behind another app (Live TV, ...),
 // and "Off" must not keep the screen saver away from that app. Its window then has no focus (Beanjar 4.4.3 and 5,
-// 2026-12-03), so the focus change runs the check again.
-var TV_HOST = "io.github.sarahahzub.tvtools", hostFailedAt = 0;
+// 2026-12-03), so the focus change runs the check again. A window without focus counts only after 20 s: at every start
+// the worker ran before the window had focus and turned Off off for 20-25 s (1.1.24 on Beanjar 4.4.3-10.3.2).
+// The checks run one after another: the focus check of a start overtook that first one and saw nothing to change.
+var TV_HOST = "io.github.sarahahzub.tvtools", hostFailedAt = 0, TV_UNFOCUSED_MS = 20000;
+var unfocusedSince = 0, syncChain = Promise.resolve(), recheck = 0;
 function browserInFront() {
   return chrome.windows.getAll({}).then(function (ws) {
-    return ws.some(function (w) { return w.focused; });
+    if (ws.some(function (w) { return w.focused; })) { unfocusedSince = 0; return true; }
+    if (!unfocusedSince) unfocusedSince = Date.now();
+    if (Date.now() - unfocusedSince >= TV_UNFOCUSED_MS) return false;
+    clearTimeout(recheck);   // look again when the 20 s are over (the 30 s alarm may come later)
+    recheck = setTimeout(function () { tvLoad().then(function (r) { syncScreenSaver(r.settings); }); },
+                         TV_UNFOCUSED_MS - (Date.now() - unfocusedSince) + 500);
+    return true;
   }).catch(function () { return true; });
 }
 function syncScreenSaver(s) {
-  if (s.screenSaver !== "off") return syncKeepScreen(false);
-  return browserInFront().then(syncKeepScreen);
+  syncChain = syncChain.then(function () {
+    if (s.screenSaver !== "off") return syncKeepScreen(false);
+    return browserInFront().then(syncKeepScreen);
+  });
+  return syncChain;
 }
 function syncKeepScreen(want) {
   return fetch(chrome.runtime.getURL("keepscreen.json"), { cache: "no-store" })
