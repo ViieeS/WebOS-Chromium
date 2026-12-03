@@ -32,7 +32,7 @@ var TV_GROUPS = [
   {
     id: "screenSaver", title: "Screen saver", section: "video",
     help: "Auto: the TV's screen saver comes on as usual, but not while a video or sound plays. Off: it doesn't come " +
-      "on while the browser is open, for players where Auto doesn't notice the video. On an OLED TV a picture that " +
+      "on while the browser is in front, for players where Auto doesn't notice the video. On an OLED TV a picture that " +
       "stays still for a long time can burn in, so use Off only while you watch.",
     options: [["auto", "Auto"], ["off", "Off"]]
   },
@@ -110,7 +110,7 @@ function tvRender(root, state, opts) {
       var note = tvAutoText(g.id, state.hardware, state.hwH264, state.lowMem, state.freeMB, state.settings);
       if (note && String(state.settings[g.id]) === "auto") row.appendChild(tvEl("div", "hint", note));
       if (g.id === "screenSaver" && state.settings.screenSaver === "off")
-        row.appendChild(tvEl("div", "hint", "No screen saver while the browser is open. OLED: mind burn-in."));
+        row.appendChild(tvEl("div", "hint", "No screen saver while the browser is in front. OLED: mind burn-in."));
       if (g.id === "maxRes" && String(state.settings.maxRes) === "2160")
         row.appendChild(tvEl("div", "hint", "4K may stutter or lag, especially when a video starts."));
       if (g.id === "uaMode" && state.settings.uaMode === "custom") row.appendChild(tvCustomUA(state, opts));

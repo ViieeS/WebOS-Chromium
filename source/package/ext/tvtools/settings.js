@@ -21,7 +21,7 @@ var TV_DEFAULTS = {
                         // minutes (10 while Lite mode is on), and the oldest one when the TV runs low on memory
   tabLimit: 0,          // close the least recently used tab above this many tabs; 0 = no limit
   pauseHidden: false,   // pause videos when their tab goes to the background
-  screenSaver: "auto",  // "auto" | "off" (2.6.0): "off" keeps the TV's screen saver away while the browser is open;
+  screenSaver: "auto",  // "auto" | "off" (2.6.0): "off" keeps the TV's screen saver away while the browser is in front;
                         // "auto" = the TV's own screen saver, except while a video or sound plays (the launcher)
   settingsVersion: 2    // 2 (2.5.0): discardMinutes may be "auto"
 };

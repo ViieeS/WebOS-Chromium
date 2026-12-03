@@ -90,14 +90,25 @@ chrome.runtime.onMessage.addListener(function (msg, sender) {
   }).catch(function (e) { console.warn("TV Tools: Cloudflare challenge", e); });
 });
 
-// SCREEN SAVER (2.6.0, issue #45): "Off" keeps the TV's screen saver away while the browser is open. The launcher's
+// SCREEN SAVER (2.6.0, issue #45): "Off" keeps the TV's screen saver away while the browser is in front. The launcher's
 // screen saver guard reads keepscreen.json ({"keepScreenOn": true|false}; run.sh links it into this folder and sets it
 // from the saved setting when the browser starts). While the browser runs, TV Tools changes it through the launcher,
 // which Chrome starts as this extension's native messaging host. Checked when the worker starts, when the setting
 // changes and with every unload check (30 s); after a failed message, again after 5 minutes.
+// Only while the browser is in front: on webOS 4 and 5 the browser keeps running behind another app (Live TV, ...),
+// and "Off" must not keep the screen saver away from that app. Its window then has no focus (Beanjar 4.4.3 and 5,
+// 2026-12-03), so the focus change runs the check again.
 var TV_HOST = "io.github.sarahahzub.tvtools", hostFailedAt = 0;
+function browserInFront() {
+  return chrome.windows.getAll({}).then(function (ws) {
+    return ws.some(function (w) { return w.focused; });
+  }).catch(function () { return true; });
+}
 function syncScreenSaver(s) {
-  var want = s.screenSaver === "off";
+  if (s.screenSaver !== "off") return syncKeepScreen(false);
+  return browserInFront().then(syncKeepScreen);
+}
+function syncKeepScreen(want) {
   return fetch(chrome.runtime.getURL("keepscreen.json"), { cache: "no-store" })
     .then(function (r) { return r.json(); })
     .then(function (j) { return j.keepScreenOn === true; }, function () { return null; })
@@ -114,6 +125,9 @@ function syncScreenSaver(s) {
 
 tvLoad().then(function (r) { applyUserAgent(r.settings); syncScreenSaver(r.settings); });
 chrome.runtime.onStartup.addListener(function () {
+  tvLoad().then(function (r) { syncScreenSaver(r.settings); });
+});
+chrome.windows.onFocusChanged.addListener(function () {
   tvLoad().then(function (r) { syncScreenSaver(r.settings); });
 });
 chrome.storage.onChanged.addListener(function (c, area) {

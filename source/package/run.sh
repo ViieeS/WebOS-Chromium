@@ -376,7 +376,7 @@ if [ -x "$B/chrome" ]; then
 	grep -q 'js=full' "$T/media.opts" 2>/dev/null && LOWMEM=false
 	JS_LITE=
 	case "$LITE_SET" in on) JS_LITE=" --lite-mode" ;; auto) [ $LOWMEM = true ] && JS_LITE=" --lite-mode" ;; esac
-	# Screen saver (TV Tools 2.6.0, issue #45): "Off" keeps the TV's screen saver away while the browser is open. The
+	# Screen saver (TV Tools 2.6.0, issue #45): "Off" keeps the TV's screen saver away while the browser is in front. The
 	# launcher's screen saver guard reads $T/keepscreen.json. It starts with the saved setting (TV Tools' storage, read as
 	# for Lite mode above: every save holds all settings), and TV Tools changes it while the browser runs through the
 	# launcher as its native messaging host (bin/run, cnrun.c tvtools_host; host manifest below). TV Tools reads the
