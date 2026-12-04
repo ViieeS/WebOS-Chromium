@@ -12,18 +12,18 @@
       "iconUri": "https://raw.githubusercontent.com/sarahahzub/WebOS-Chromium/main/assets/icon.png",
       "manifest": {
         "id": "io.github.sarahahzub.chromium",
-        "version": "1.1.23",
+        "version": "1.1.25",
         "type": "native",
         "title": "Chromium Browser",
         "appDescription": "Native Chromium with the full Chrome UI, GPU rendering and hardware video decoding",
         "iconUri": "https://raw.githubusercontent.com/sarahahzub/WebOS-Chromium/main/assets/icon.png",
         "sourceUrl": "https://github.com/sarahahzub/WebOS-Chromium",
         "rootRequired": false,
-        "ipkUrl": "https://github.com/sarahahzub/WebOS-Chromium/releases/download/v1.1.23/io.github.sarahahzub.chromium_1.1.23_arm.ipk",
+        "ipkUrl": "https://github.com/sarahahzub/WebOS-Chromium/releases/download/v1.1.25/io.github.sarahahzub.chromium_1.1.25_arm.ipk",
         "ipkHash": {
-          "sha256": "4abbc8f32447e30b201153019ba916fdb64d953b3eadcc67a9ce58f600080583"
+          "sha256": "b965e7f540303eef696769d95956e0c8e6eba3a93b444e275f985c3abf5c4518"
         },
-        "ipkSize": 110466868
+        "ipkSize": 110472638
       },
       "shortDescription": "Native Chromium with GPU drawing and hardware video. webOS 4.4 and newer",
       "fullDescriptionUrl": "https://raw.githubusercontent.com/sarahahzub/WebOS-Chromium/main/webosbrew/description.html"
