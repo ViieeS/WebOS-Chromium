@@ -51,6 +51,19 @@ python3 build/util/lastchange.py -m SKIA_COMMIT_HASH -s third_party/skia --heade
 python3 build/util/lastchange.py -m DAWN_COMMIT_HASH -s third_party/dawn --revision gpu/webgpu/DAWN_VERSION \
 	--header gpu/webgpu/dawn_commit_hash.h || true
 
+# PGO profile for chrome_pgo_phase = 2 (args.gn): Chromium's Android arm32 one, the only arm32 profile Chromium
+# publishes. GN picks the x64 desktop Linux profile for target_os = "linux", so args.gn names this file in
+# pgo_data_path. Its name is pinned per Chromium revision; a plain HTTPS GET returns it uncompressed (no gsutil).
+PGO_NAME=$(cat chrome/build/android-arm32.pgo.txt)
+PGO=chrome/build/pgo_profiles/android-arm32.profdata
+if [ "$(cat "$PGO.name" 2>/dev/null)" != "$PGO_NAME" ]; then
+	log "PGO profile $PGO_NAME"
+	mkdir -p "$(dirname "$PGO")"
+	curl -fsSL "https://storage.googleapis.com/chromium-optimization-profiles/pgo_profiles/$PGO_NAME" -o "$PGO.tmp"
+	mv "$PGO.tmp" "$PGO"
+	echo "$PGO_NAME" > "$PGO.name"
+fi
+
 # Rust target specs (the go/no-go needed RUST_TARGET_PATH for the Rust std build).
 RUSTC=$SRC/third_party/rust-toolchain/bin/rustc
 mkdir -p "$RUST_TARGET_PATH"

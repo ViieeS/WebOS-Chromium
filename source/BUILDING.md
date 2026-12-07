@@ -37,7 +37,8 @@ Keep these paths: ninja and ccache remember absolute paths.
 Run them from this folder.
 
 1. `modal run modalapp/build.py::setup_source` downloads chromium151 at the pinned commit with Chromium's clang, Rust
-   and node, and saves it as the snapshot `src` (about 6 GB).
+   and node, and Chromium's Android arm32 PGO profile (227 MB, used by `args.gn`), and saves it as the snapshot `src`
+   (about 6 GB). A `src` snapshot from before the PGO profile needs this step once more.
 2. `modal run modalapp/build.py::build_sysroot`, then `modal run modalapp/build.py::build_sysroot_compat`, make the
    target sysroot: Ubuntu 22.04 packages at the versions in `container/sysroot-pinned.txt` (from Launchpad, sha256
    checked), the stub libraries from `container/tvabi/`, and glibc 2.24 from Debian. With the old glibc, one build

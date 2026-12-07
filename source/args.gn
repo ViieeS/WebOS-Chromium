@@ -48,7 +48,8 @@ optimize_for_size = true   # 2026-10-31: official ThinLTO alone made chrome BIGG
                            # MB, build 20261030T161820Z): Linux official tunes for speed (-O2, import-instr-limit 30,
                            # inlinehint-threshold 360). This gives -Os everywhere and drops those inline boosts.
 thin_lto_enable_optimizations = false   # no cross-module optimisation at link (LTO -O0), smaller like Android size builds
-chrome_pgo_phase = 0   # size: official Linux builds want a PGO profile we do not download
+chrome_pgo_phase = 2   # 2026-12-07, issue #43: Android arm32 profile, Speedometer 3.1 +16 %, chrome +10.8 MB, RSS +7 MB
+pgo_data_path = "//chrome/build/pgo_profiles/android-arm32.profdata"   # downloaded by container/setup-source.sh
 exclude_unwind_tables = true   # size: no .eh_frame unwind tables (crash stacks need the unstripped binary anyway)
 blink_symbol_level = 0
 v8_symbol_level = 0
